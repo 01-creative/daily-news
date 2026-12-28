@@ -125,7 +125,7 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-端到端验证在 GitHub Actions：运行时 PR 已用临时 push-triggered smoke 完成真实 plan+generate 干跑（不发布；工作流已移除，记录见 PR），合并后又从 `main` 跑 `workflow_dispatch` 的 `dry_run=true`（建议 `publish_date` 选近期、`force=true`）检查 `briefing-output`/`briefing-raw` 与 run 日志。**真实 publish/Feishu 已于 2026-12-28 通过手动运行验证**（`dry_run=false, force=true, publish_date=2026-12-26`，run `52320758824`）：生成 4 漏洞/3 论文/2 事件、3805 units，2,497,832 tokens，67 turns、66 次工具调用、无打回；publish 提交 `f9876141`，飞书发送 1 条，`automation-state` 清零；`report-weekly-2026-12-26` 因旧报告已存在（md 是修改而非新增）未被 tag workflow 自动创建，已手动补打到 `f9876141`。CI 构建 runtime 镜像并做 `--version`/import 冒烟，不调用真实模型。长篇解读关闭时由主流程测试覆盖；开启后建议先做一次 `dry_run`，并检查 `report.json.deep_dive`、`deep-dive-plan.json` 与审计。长读的真实模型调用需要在开启配置后的干跑中验证（默认关闭状态下不会触发）；`BRIEFING_DEEP_DIVE_TIMEOUT_SECONDS`（默认 600s）可调长读单次超时。
+端到端验证在 GitHub Actions：运行时 PR 已用临时 push-triggered smoke 完成真实 plan+generate 干跑（不发布；工作流已移除，记录见 PR），合并后又从 `main` 跑 `workflow_dispatch` 的 `dry_run=true`（建议 `publish_date` 选近期、`force=true`）检查 `briefing-output`/`briefing-raw` 与 run 日志。**真实 publish/Feishu 已于 2026-12-28 通过手动运行验证**：首次 run `52320758824` 的表单式报告（4/3/2、3805 units、2.50M tokens、提交 `f9876141`、飞书 1 条）随后被散文版替换；最新 run **`52340332429`**（`dry_run=false, force=true, publish_date=2026-12-26`）生成 4 漏洞/3 论文/2 事件、**4903 units、1,847,445 tokens**，63 turns、62 次工具调用、无打回；报告覆盖 anacron、Apple MobileBackup、Quantum CatDV、Proxmox VE 与 Ivanti/NHG Health，均先交代组件背景、无字段标签；publish 提交 **`edca3b39`**，飞书分 2 片发送，`automation-state` 清零，main CI `52341621579` 成功，快照 tag `snapshot-2026.12.29-8`。`report-weekly-2026-12-26` 因旧报告已存在（md 是修改而非新增）未被 tag workflow 自动创建，已手动补打到首次发布 `f9876141`；按“已有标签不覆盖”，重发提交 `edca3b39` 未移动该 tag。CI 构建 runtime 镜像并做 `--version`/import 冒烟，不调用真实模型。长篇解读关闭时由主流程测试覆盖；开启后建议先做一次 `dry_run`，并检查 `report.json.deep_dive`、`deep-dive-plan.json` 与审计。长读的真实模型调用需要在开启配置后的干跑中验证（默认关闭状态下不会触发）；`BRIEFING_DEEP_DIVE_TIMEOUT_SECONDS`（默认 600s）可调长读单次超时。
 
 ## 9. 当前限制
 
@@ -137,7 +137,7 @@ python -m venv .venv
 - `Bash` 是允许的工具，因此 Bash 命令/输出中的 URL 也计入证据（WebFetch 失败时的回退）；证据链只能证明“该 URL 出现在工具结果中”，不能证明模型没有伪造命令输出。
 - agent 容器可访问公网，私网域名解析（如 `127.0.0.1.nip.io`）、HTML 实体混淆、正文内嵌 URL 不在静态校验内；提示注入无法完全消除（但 agent 无仓库写权限与密钥）。
 - 生成/发布前的密钥扫描会命中常见密钥形态；若报告正文或网页原文出现类似 token/私钥的真实字符串，生成或发布可能被安全中止，需要人工检查后重跑。
-- 生成时 stderr 可能出现 `[claude-code:unrecognized_model] {"model":"deepseek-v4-flash",...}` 警告；实测正常完成，属于 CLI 对自定义模型名的提示，不阻塞。成功运行的主报告用量在 1.68M–2.50M 波动（无打回）；若触发打回，预算可能不足，届时按约定的熔断线记录并评估，不擅自放大。
+- 生成时 stderr 可能出现 `[claude-code:unrecognized_model] {"model":"deepseek-v4-flash",...}` 警告；实测正常完成，属于 CLI 对自定义模型名的提示，不阻塞。成功运行的主报告用量在 1.68M–2.80M 波动（无打回）；若触发打回，预算可能不足，届时按约定的熔断线记录并评估，不擅自放大。
 - 主报告实测用量波动较大：官方 `workflow_dispatch` 干跑一次以 1.68M 成功（run 52313098737，3313 units），另一次在 3M 处触发熔断（代理收到 429 后失败，未发布、未写失败标记）。3M 对当前提示词/研究深度是**紧约束**；熔断触发时主报告失败并按失败策略处理，是否调整上限需用后续多期数据评估。
-- **3M 对照**：旧管线四周（12/5、12/12、12/19、12/26）总量（缓存命中+未命中+输出）为 0.58M、0.75M、1.86M、2.15M；新管线成功运行 1.68M（干跑）、2.39M（分支 smoke）、2.50M（真实发布），另一次在 3M 熔断。结论：3M 对主报告通常够用，但余量约 0.5M、并非宽裕；当前不调整上限，继续看多期数据。真实发布后剩余约 0.5M，长篇解读若开启很可能因预算不足跳过。
-- **报告 tag 边界**：`tag.yml` 只对 `diff-filter=A`（新增报告 Markdown）创建 `report-*` tag；用 `force` 覆盖已存在的旧报告或旧管线报告时不会自动补 tag，需要时人工补打。`2026-12-26` 的 `report-weekly-2026-12-26` 已补打到发布提交 `f9876141`。
+- **3M 对照**：旧管线四周（12/5、12/12、12/19、12/26）总量（缓存命中+未命中+输出）为 0.58M、0.75M、1.86M、2.15M；新管线成功运行 1.68M（干跑）、2.39M（分支 smoke）、1.85M–2.80M（真实/干跑；最新真实发布 1.85M），另一次在 3M 熔断。结论：3M 对主报告通常够用，但余量不大、并非宽裕；当前不调整上限，继续看多期数据。最新真实发布后剩余约 1.15M，长篇解读若开启仍可能因预算不足跳过。
+- **报告 tag 边界**：`tag.yml` 只对 `diff-filter=A`（新增报告 Markdown）创建 `report-*` tag；用 `force` 覆盖已存在的旧报告或旧管线报告时不会自动补 tag，需要时人工补打。`2026-12-26` 的 `report-weekly-2026-12-26` 已补打到首次发布 `f9876141`；此后 `force` 重发提交 `edca3b39` 未移动已有 tag（按“已有标签不覆盖”）。
