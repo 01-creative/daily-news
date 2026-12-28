@@ -357,10 +357,10 @@ class Sandbox:
         agent_name = f"briefing-agent-{self.run_id}-{self._counter}"
         self._agent_names.add(agent_name)
         before = self.usage()
-        args = self._agent_args(
-            agent_name=agent_name,
-            prompt_path=prompt_path,
-        )
+        args = [
+            "docker",
+            *self._agent_args(agent_name=agent_name, prompt_path=prompt_path),
+        ]
         start = time.monotonic()
         timed_out = False
         exit_code: int | None = None

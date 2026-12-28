@@ -129,3 +129,47 @@ def test_docker_cli_subprocess_does_not_inherit_the_model_key(
     assert "ANTHROPIC_AUTH_TOKEN" not in env
     assert "BRIEFING_PUSH_TOKEN" not in env
     assert REAL_KEY not in repr(env)
+
+
+def test_run_agent_launches_docker_cli_not_a_bare_subcommand(
+    tmp_path: Path, monkeypatch
+) -> None:
+    sandbox = _sandbox(tmp_path / "run")
+    sandbox._started = True
+    calls: dict[str, object] = {}
+
+    class FakeProc:
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def fake_popen(args, **kwargs):
+        calls["args"] = args
+        calls["env"] = kwargs.get("env")
+        return FakeProc()
+
+    monkeypatch.setattr(sandbox_module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        sandbox_module,
+        "_docker",
+        lambda args, **kwargs: SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+    monkeypatch.setattr(
+        sandbox_module,
+        "_read_json",
+        lambda *args, **kwargs: {
+            "max_tokens": 100,
+            "total_tokens": 0,
+            "requests": 0,
+            "exhausted": False,
+        },
+    )
+    run = sandbox.run_agent(phase="main", prompt="prompt")
+    args = calls["args"]
+    assert isinstance(args, list)
+    assert args[0] == "docker"
+    assert args[1] == "run"
+    assert "--read-only" in args
+    assert run.exit_code == 0
+    env = calls["env"]
+    assert isinstance(env, dict)
+    assert "ANTHROPIC_AUTH_TOKEN" not in env
