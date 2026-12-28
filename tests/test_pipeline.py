@@ -52,6 +52,7 @@ def _vuln(url: str, first_published: str = "2026-12-20 10:00") -> dict:
         "severity": "high",
         "cve_ids": ["CVE-2026-1234"],
         "first_published": first_published,
+        "context": "测试组件广泛用于生产环境。",
         "what": "测试根因与触发条件。",
         "why": "影响通用组件。",
         "action": "尽快打补丁。",
@@ -262,7 +263,9 @@ def test_valid_report_is_rendered_and_audited(tmp_path: Path, fake_sandbox) -> N
     markdown = (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
     assert markdown.startswith("网安周报 | 2026-12-19 → 2026-12-26\n")
     assert "【高危】CVE-2026-1234 — 测试漏洞" in markdown
-    assert "前提/不受影响：无特殊前提；默认配置受影响。" in markdown
+    assert "测试组件广泛用于生产环境。" in markdown
+    assert "该漏洞已发现在野利用。无特殊前提；默认配置受影响。" in markdown
+    assert "前提/不受影响：" not in markdown
     assert "本周判断" in markdown
     assert "学习点" not in markdown
     stored = json.loads((tmp_path / "out" / "report.json").read_text(encoding="utf-8"))
@@ -435,7 +438,10 @@ def test_enabled_deep_dive_runs_second_call_and_publishes_segment(
     markdown = (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
     assert "━━━━ 长篇解读 ━━━━" in markdown
     assert "【连载 1/1】Artex 专题：公开线索连载" in markdown
-    assert "背景/时间线：" in markdown and "下一步观察：" in markdown
+    assert "背" * 400 in markdown
+    assert "背景/时间线：" not in markdown
+    assert "下一步观察：" not in markdown
+    assert "标题：" not in markdown
     stored = json.loads((tmp_path / "out" / "report.json").read_text(encoding="utf-8"))
     assert stored["deep_dive"]["status"] == "published"
     assert stored["deep_dive"]["topic_id"] == "artex"

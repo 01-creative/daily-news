@@ -54,6 +54,7 @@ def vuln_item(**overrides: Any) -> dict[str, Any]:
         "title": "示例漏洞",
         "severity": "high",
         "first_published": "2026-12-22",
+        "context": "示例组件是某个广泛部署的基础设施组件。",
         "what": "漏洞说明",
         "why": "影响重要系统",
         "action": "尽快升级到修复版本",
@@ -1366,8 +1367,8 @@ def test_item_counts_at_limit_pass() -> None:
     ("section_name", "builder", "field"),
     [
         *[("vulnerabilities", vuln_item, field) for field in (
-            "title", "severity", "first_published", "what", "why", "action", "status",
-            "preconditions", "sources",
+            "title", "severity", "first_published", "context", "what", "why", "action",
+            "status", "preconditions", "sources",
         )],
         *[("papers", paper_item, field) for field in (
             "title", "venue", "first_published", "contribution", "why", "sources"
@@ -1411,6 +1412,7 @@ def test_daily_news_ctf_required_fields(field: str) -> None:
         ("status", "fixed", "取值必须是 in_wild / poc / disclosed / disputed / unknown 之一"),
         ("follow_up", "yes", "类型应为 boolean（实际为 string）"),
         ("title", "   ", "不能为空或仅空白"),
+        ("context", "   ", "不能为空或仅空白"),
         ("preconditions", "   ", "不能为空或仅空白"),
     ],
 )
@@ -1505,6 +1507,7 @@ def test_missing_preconditions_fails_via_schema() -> None:
     ("section_name", "builder", "field", "limit"),
     [
         ("vulnerabilities", vuln_item, "title", 200),
+        ("vulnerabilities", vuln_item, "context", 900),
         ("vulnerabilities", vuln_item, "what", 1200),
         ("vulnerabilities", vuln_item, "why", 800),
         ("vulnerabilities", vuln_item, "action", 600),
@@ -1532,7 +1535,14 @@ def test_text_field_max_lengths(
 def test_text_at_max_length_passes() -> None:
     report = weekly_report(
         vulnerabilities=section(
-            [vuln_item(title="字" * 200, what="字" * 1200, status_note="字" * 300)]
+            [
+                vuln_item(
+                    title="字" * 200,
+                    context="字" * 900,
+                    what="字" * 1200,
+                    status_note="字" * 300,
+                )
+            ]
         ),
         papers=section([paper_item(contribution="字" * 800, boundary="字" * 800)]),
     )
