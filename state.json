@@ -1,13 +1,4 @@
 {
-  "failed_reports": {
-    "state-smoke:2026-12-28": {
-      "failed_at": "2026-12-28T13:37:16.452033+00:00",
-      "publish_date": "2026-12-28",
-      "reason": "state API smoke; will clear",
-      "report_id": "state-smoke:2026-12-28",
-      "report_type": "weekly",
-      "stage": "test"
-    }
-  },
+  "failed_reports": {},
   "version": 1
 }
