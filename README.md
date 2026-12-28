@@ -12,10 +12,14 @@
 - 2026-12-28 已手动真实运行验证闭环两次；最新一次 `52340332429` 使用散文版报告：4 漏洞 / 3 论文 / 2 事件、4903 units、1.85M tokens，提交 `edca3b39`，飞书分 2 片发送，状态清零。首次真实运行 `52320758824` 的 3805 units 表单式报告已被替换；`report-weekly-2026-12-26` 指向首次发布 `f9876141`（重发为修改而非新增，tag workflow 只对新增报告打 tag；已有标签不覆盖、未随重发移动）。
 - 原始 agent 事件流保留 90 天 artifact；提交内保存脱敏审计、最终 JSON 与失败原因。
 
-**长篇解读（实验，默认关闭）**：`experimental.deep_dive=true` 时，周报在主报告通过校验后，用**剩余 3M 预算**再跑一次独立代理，每周最多 0–1 段、每段 1000–3000 units；AI 维护 `content/deep-dive-plan.json`（初始种子 `cairn`、`artex`、`REA`、`artexPOT`），计划随报告提交。主报告优先；预算不足、计划/正文校验失败或代理失败只会跳过长篇解读并在 JSON/审计里记录原因，不阻塞主报告。该功能默认关闭，开启后先 `dry_run` 干跑再观察效果。
+**长篇解读（实验，默认关闭）**：`experimental.deep_dive=true` 时，周报在主报告通过校验后，用**剩余 5M 预算**再跑一次独立代理，每周最多 0–1 段、每段 1000–3000 units；AI 维护 `content/deep-dive-plan.json`（初始种子 `cairn`、`artex`、`REA`、`artexPOT`），计划随报告提交。主报告优先；预算不足、计划/正文校验失败或代理失败只会跳过长篇解读并在 JSON/审计里记录原因，不阻塞主报告。该功能默认关闭，开启后先 `dry_run` 干跑再观察效果。
 
 **写作风格**：报告面向专业研究者，最终呈现为连贯散文，不显示"是什么：/贡献：/为什么重要："等字段标签。漏洞条目必须先交代组件背景（`context`：是什么、谁在用、典型暴露面；有公开依据时再写推出/版本沿革与维护状态，查不到就不写；不常见组件 2–5 句，常见组件或平台一句带过，平台内部组件仍要 1–2 句），再讲漏洞、影响与行动；论文与事件条目同样按研究简报/情报简报的行文组织。提示词恢复了旧版"主编 + 情报分析师"的编辑原则：不追求覆盖面、信息密度优先、宁短勿长、不凑数。
 默认配置见 [`config/update.toml`](config/update.toml)。运行、手动触发、失败处理、安全边界与审计说明见 [`docs/operations.md`](docs/operations.md)。
+
+## 基于本仓库创建自己的项目
+
+本仓库是公开的，但**Actions secrets、发布 PAT、飞书 webhook、`automation-state` 状态分支和已有报告都属于当前维护者**，不应该也不会被其他人共用。其他人要运行自己的 news 项目，请使用 GitHub 的 **Use this template**（本仓库已设为 template）或 fork，然后配置自己的 Actions secrets 与 `config/update.toml`。完整步骤（权限、secrets、分支保护、首次干跑/真实运行、自定义模型/飞书、费用与安全边界）见 [`docs/fork-setup.md`](docs/fork-setup.md)。
 
 ## 目录
 
@@ -51,3 +55,7 @@ python -m venv .venv
 ```
 
 贡献与审查规则见 [`AGENTS.md`](AGENTS.md)。
+
+## License
+
+MIT；见 [`LICENSE`](LICENSE)。基于本仓库创建自己的项目时，保留版权与许可声明即可。

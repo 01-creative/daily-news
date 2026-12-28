@@ -14,7 +14,7 @@
 ``RELAY_DUMMY_TOKEN``
     agent 持有的假 token；``Authorization: Bearer`` 或 ``x-api-key`` 携带它才放行。
 ``RELAY_MAX_TOKENS``
-    单期 token 预算，默认 3000000；累计 ``total_tokens >= max_tokens`` 后拒绝后续请求。
+    单期 token 预算，默认 5000000；累计 ``total_tokens >= max_tokens`` 后拒绝后续请求。
 ``RELAY_HOST`` / ``RELAY_PORT``
     监听地址，默认 ``0.0.0.0:8787``；``RELAY_PORT=0`` 让系统分配端口（测试用）。
 ``RELAY_UPSTREAM_TIMEOUT``
@@ -64,7 +64,7 @@ from typing import Any, cast
 from urllib.parse import urlsplit
 
 DEFAULT_UPSTREAM_BASE_URL = "https://api.deepseek.com/anthropic"
-DEFAULT_MAX_TOKENS = 3_000_000
+DEFAULT_MAX_TOKENS = 5_000_000
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8787
 DEFAULT_UPSTREAM_TIMEOUT = 300.0

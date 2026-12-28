@@ -51,7 +51,7 @@ def test_shipped_config_matches_documented_v0_5_defaults() -> None:
         timezone="Asia/Shanghai",
         enabled=True,
         deep_dive=False,
-        max_tokens=3_000_000,
+        max_tokens=5_000_000,
     )
 
 
