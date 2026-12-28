@@ -17,6 +17,7 @@ CONFIG = REPO_ROOT / "config" / "update.toml"
 
 VULN_URL = "https://advisory.example/cve-2026-1234"
 PAPER_URL = "https://paper.example/abs"
+NEWS_URL = "https://news.example/item"
 WRONG_URL = "https://not-in-evidence.example/x"
 
 PLAN = {
@@ -31,13 +32,25 @@ PLAN = {
     "dry_run": False,
 }
 
+DAILY_PLAN = {
+    "action": "generate",
+    "report_type": "daily",
+    "publish_date": "2026-12-26",
+    "report_id": "daily:2026-12-26",
+    "publish_at": "2026-12-26T06:00:00+08:00",
+    "start_at": "2026-12-26T06:00:00+08:00",
+    "window_start": "2026-12-25T06:00:00+08:00",
+    "window_end": "2026-12-26T06:00:00+08:00",
+    "dry_run": False,
+}
 
-def _vuln(url: str) -> dict:
+
+def _vuln(url: str, first_published: str = "2026-12-20 10:00") -> dict:
     return {
         "title": "CVE-2026-1234 — 测试漏洞",
         "severity": "high",
         "cve_ids": ["CVE-2026-1234"],
-        "first_published": "2026-12-20 10:00",
+        "first_published": first_published,
         "what": "测试根因与触发条件。",
         "why": "影响通用组件。",
         "action": "尽快打补丁。",
@@ -47,11 +60,11 @@ def _vuln(url: str) -> dict:
     }
 
 
-def _paper(url: str) -> dict:
+def _paper(url: str, first_published: str = "2026-12-21") -> dict:
     return {
         "title": "A Test Paper",
         "venue": "arXiv 预印本",
-        "first_published": "2026-12-21",
+        "first_published": first_published,
         "contribution": "提出一种新的检测方法。",
         "why": "对检测研究有启发。",
         "boundary": "样本有限，未经同行评审。",
@@ -66,6 +79,39 @@ def _report(*, paper_url: str = PAPER_URL, vuln_url: str = VULN_URL) -> dict:
         "incidents": {"items": [], "empty_note": "本周未发现达到门槛的安全事件。"},
         "judgment": {"text": "本周重点在通用组件漏洞。"},
     }
+
+
+def _incident(url: str, first_published: str = "2026-12-25") -> dict:
+    return {
+        "title": "测试安全资讯",
+        "first_published": first_published,
+        "what": "测试事件经过。",
+        "why": "与防守方相关。",
+        "sources": [{"url": url}],
+    }
+
+
+def _daily_report(
+    *,
+    summary: str | None = None,
+    extended: bool | None = None,
+    paper_url: str = PAPER_URL,
+    vuln_url: str = VULN_URL,
+    news_url: str = NEWS_URL,
+) -> dict:
+    report: dict = {
+        "vulnerabilities": {
+            "items": [_vuln(vuln_url, "2026-12-25 08:00")],
+            "empty_note": None,
+        },
+        "papers": {"items": [_paper(paper_url, "2026-12-25")], "empty_note": None},
+        "news_ctf": {"items": [_incident(news_url)], "empty_note": None},
+    }
+    if summary is not None:
+        report["summary"] = summary
+    if extended is not None:
+        report["extended"] = extended
+    return report
 
 
 def _session(report: dict, urls: list[str]) -> AgentSession:
@@ -307,3 +353,56 @@ def test_previous_reports_selects_last_issue_and_three_days(tmp_path: Path) -> N
         ("2026-12-24", "daily 2026-12-24"),
         ("2026-12-25", "daily 2026-12-25"),
     ]
+
+
+def test_daily_repair_uses_safe_repaired_optional_fields(
+    tmp_path: Path, fake_sandbox
+) -> None:
+    config = tmp_path / "daily.toml"
+    config.write_text(
+        CONFIG.read_text(encoding="utf-8").replace(
+            'report_type = "weekly"', 'report_type = "daily"'
+        ),
+        encoding="utf-8",
+    )
+    bad = _daily_report(summary="主线 <script>alert(1)</script>", paper_url=WRONG_URL)
+    good = _daily_report(summary="修复后的安全摘要。")
+    initial = _session(bad, [VULN_URL, NEWS_URL])
+    repair = _session(good, [VULN_URL, PAPER_URL, NEWS_URL])
+    FakeSandbox.sessions = [initial, repair]
+    result = pipeline.generate_report(
+        plan=DAILY_PLAN,
+        config_path=config,
+        repo_root=tmp_path / "repo",
+        out_dir=tmp_path / "out",
+        raw_dir=tmp_path / "raw",
+        image="test-image",
+        env={"ANTHROPIC_AUTH_TOKEN": "test-api-key"},
+    )
+    assert result.failed_sections == ()
+    stored = json.loads((tmp_path / "out" / "report.json").read_text(encoding="utf-8"))
+    assert stored["summary"] == "修复后的安全摘要。"
+    assert stored["report_type"] == "daily"
+    assert "judgment" not in stored["sections"]
+    assert stored["sections"]["news_ctf"]["status"] == "ok"
+    audit = json.loads((tmp_path / "out" / "audit" / "run.json").read_text(encoding="utf-8"))
+    assert audit["repair"]["attempted"] is True
+    assert any(
+        "summary" in error for error in audit["validation"]["initial"]["global_errors"]
+    )
+
+
+def test_destructive_cleanup_targets_cannot_be_repo_root(tmp_path: Path, fake_sandbox) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    with pytest.raises(pipeline.GenerationError, match="不能是仓库根目录"):
+        pipeline.generate_report(
+            plan=PLAN,
+            config_path=CONFIG,
+            repo_root=repo,
+            out_dir=repo,
+            raw_dir=tmp_path / "raw",
+            image="test-image",
+            env={"ANTHROPIC_AUTH_TOKEN": "test-api-key"},
+        )
+    assert FakeSandbox.phases == []

@@ -33,7 +33,7 @@
 - `force=true`：忽略已有报告/失败标记，重新生成（真实运行会发布）；
 - `publish_date=YYYY-MM-DD`：指定目标发布日（周报必须是配置的星期几）。
 
-细则与失败处理见 [`docs/operations.md`](docs/operations.md)。
+正式手动入口在 `main`（GitHub 只从默认分支索引 `workflow_dispatch`）；真实运行只能从 `main` 触发，分支上只允许 `dry_run`/临时 smoke。`dry_run` 与真实运行都会检查所需 secrets 是否存在（只判断存在性，不读取值）。失败标记、finalize 兜底与飞书失败边界见 [`docs/operations.md`](docs/operations.md)。
 
 ## 本地开发
 

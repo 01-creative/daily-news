@@ -19,6 +19,8 @@
     监听地址，默认 ``0.0.0.0:8787``；``RELAY_PORT=0`` 让系统分配端口（测试用）。
 ``RELAY_UPSTREAM_TIMEOUT``
     可选；连接/读取上游的空闲超时秒数，默认 300。
+``RELAY_MAX_REQUEST_BYTES``
+    可选；入站请求体上限，默认 32 MiB；超过时返回 413 并丢弃请求体。
 
 路由与行为
 ----------
@@ -26,14 +28,19 @@
   ``HEAD`` 同路由返回同样的状态与头（无 body）；这些路由不鉴权。
   ``/usage`` 字段：``max_tokens``、``total_tokens``、``requests``（已获准转发的
   ``/v1/...`` 请求数）、``exhausted``、``last_request_tokens``、``by_kind``。
-- ``POST /v1/...`` → 校验 dummy 后转发到上游（path + query 原样拼接），流式 SSE 逐块
-  转发并 flush；响应状态与 Content-Type 透传；其他路径/方法（含 ``HEAD /api/hello``）→ 404。
+- ``POST /v1/...`` → 先严格校验请求目标（仅允许规范化的 ``/v1/...`` 路径，拒绝
+  ``.``/``..`` 段、``//``、``%``、反斜杠、控制字符、fragment 与绝对形式），再校验
+  dummy，然后转发到上游（path + query 原样拼接）。流式 SSE 逐块转发并 flush；客户端
+  中途断开时继续读完上游以完整计数，但不再向客户端收尾。响应状态与 Content-Type
+  透传；其他路径/方法（含 ``HEAD /api/hello``）→ 404。
 - token 计数优先取响应 usage 的输入/输出/缓存字段，并兼容 OpenAI 风格
   ``prompt_tokens`` / ``completion_tokens`` / ``total_tokens``。一次请求只提交一次：
   ``message_start`` 与 ``message_delta`` 的累计值按字段取最大后合并；解析失败按 0 计并继续。
   ``/usage`` 的 ``by_kind`` 各项之和恒等于 ``total_tokens``（无法归类的直接 total 记入
   ``unattributed_tokens``）。
-- 预算在请求开始时检查；并发请求可能同时通过检查而略微超出上限，之后的请求会被 429 拒绝。
+- 上游请求按中继串行化（一个 upstream slot）；获得 slot 后复查预算，再读请求体/转发，
+  结束后提交 usage 并释放。并发请求不会各自同时放行导致成倍超限；只有单个响应自身
+  可能超过剩余额度，之后请求会被 429 拒绝。
 """
 
 from __future__ import annotations
@@ -48,7 +55,8 @@ import signal
 import ssl
 import sys
 import threading
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -60,10 +68,18 @@ DEFAULT_MAX_TOKENS = 3_000_000
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8787
 DEFAULT_UPSTREAM_TIMEOUT = 300.0
+DEFAULT_MAX_REQUEST_BYTES = 32 * 1024 * 1024
 
 _CLIENT_IDLE_TIMEOUT = 600.0
 _COPY_CHUNK_SIZE = 65_536
 _MAX_CHUNK_LINE = 65_536
+_MAX_TRAILER_BYTES = 65_536
+
+# RFC 3986 path 字符（不含 ``%``，编码分隔符一律拒绝）；只用于 ``/v1/...`` 路径部分。
+_SAFE_PATH_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    "-._~!$&'()*+,;=:@/"
+)
 
 _HOP_BY_HOP_HEADERS = frozenset(
     {
@@ -181,6 +197,7 @@ class RelayConfig:
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
     upstream_timeout: float = DEFAULT_UPSTREAM_TIMEOUT
+    max_request_bytes: int = DEFAULT_MAX_REQUEST_BYTES
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "upstream_base_url", self.upstream_base_url.strip())
@@ -214,6 +231,12 @@ class RelayConfig:
             or not self.upstream_timeout > 0
         ):
             raise RelayConfigError("RELAY_UPSTREAM_TIMEOUT must be a positive number")
+        if (
+            isinstance(self.max_request_bytes, bool)
+            or not isinstance(self.max_request_bytes, int)
+            or self.max_request_bytes <= 0
+        ):
+            raise RelayConfigError("RELAY_MAX_REQUEST_BYTES must be a positive integer")
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] | None = None) -> RelayConfig:
@@ -226,6 +249,9 @@ class RelayConfig:
         host = _env_value(env, "RELAY_HOST") or DEFAULT_HOST
         port = _env_int(env, "RELAY_PORT", DEFAULT_PORT)
         upstream_timeout = _env_float(env, "RELAY_UPSTREAM_TIMEOUT", DEFAULT_UPSTREAM_TIMEOUT)
+        max_request_bytes = _env_int(
+            env, "RELAY_MAX_REQUEST_BYTES", DEFAULT_MAX_REQUEST_BYTES
+        )
         return cls(
             upstream_base_url=upstream,
             api_key=api_key,
@@ -234,6 +260,7 @@ class RelayConfig:
             host=host,
             port=port,
             upstream_timeout=upstream_timeout,
+            max_request_bytes=max_request_bytes,
         )
 
 
@@ -392,11 +419,18 @@ class RelayState:
 
     def __init__(self, max_tokens: int) -> None:
         self._lock = threading.Lock()
+        self._upstream_slot = threading.Lock()
         self._max_tokens = max_tokens
         self._total_tokens = 0
         self._requests = 0
         self._last_request_tokens = 0
         self._by_kind = dict.fromkeys(_BY_KIND_KEYS, 0)
+
+    @contextmanager
+    def upstream_slot(self) -> Iterator[None]:
+        """串行化上游转发：同一时刻只允许一个请求读请求体/转发/提交 usage。"""
+        with self._upstream_slot:
+            yield
 
     def exhausted(self) -> bool:
         with self._lock:
@@ -472,6 +506,44 @@ def _authorized(headers: Message, dummy_token: str) -> bool:
         if hmac.compare_digest(value.strip().encode("utf-8"), expected):
             return True
     return False
+
+
+def _is_safe_v1_target(request_target: str) -> bool:
+    """严格校验 POST 请求目标：只放行规范化、位于 ``/v1/`` 下的安全路径。
+
+    拒绝：绝对形式/不以 ``/v1/`` 开头、``.`` 段、``..`` 段及以 ``..`` 开头的段
+    （含 ``..;`` 这类 matrix-param 变体）、空段（``//`` 或尾斜杠）、反斜杠（整个
+    target）、路径中的 ``%`` 编码、路径非法字符（含控制字符/非 ASCII）、fragment
+    （``#``）以及 query 中的控制字符。query 本身原样保留。
+    """
+    if (
+        not request_target.startswith("/v1/")
+        or "#" in request_target
+        or "\\" in request_target
+    ):
+        return False
+    if any(ord(ch) < 0x21 or ord(ch) == 0x7F for ch in request_target):
+        return False
+    path, _, _query = request_target.partition("?")
+    if any(ch not in _SAFE_PATH_CHARS for ch in path):
+        return False
+    segments = path.split("/")
+    for segment in segments[2:]:
+        if not segment or segment == "." or segment.startswith(".."):
+            return False
+    return True
+
+
+class _RequestBodyError(Exception):
+    """读取入站请求体失败的基类。"""
+
+
+class _BodyTooLargeError(_RequestBodyError):
+    """请求体超过 RELAY_MAX_REQUEST_BYTES；返回 413。"""
+
+
+class _InvalidRequestBodyError(_RequestBodyError):
+    """Content-Length / chunked 编码无效；返回 400。"""
 
 
 def _upstream_request_target(upstream: _UpstreamTarget, request_path: str) -> str:
@@ -568,15 +640,18 @@ class RelayHandler(BaseHTTPRequestHandler):
         self._send_not_found(head_only=True)
 
     def do_POST(self) -> None:
-        path, _ = self._split_path()
-        if not path.startswith("/v1/"):
-            self._discard_request_body()
+        server = self._relay_server()
+        # 校验原始 requestline 中的 target：http.server 会把以 ``//`` 开头的 target
+        # 折叠成单个 ``/``（gh-87389），只看 self.path 会漏掉 ``//v1/...``。
+        if not _is_safe_v1_target(self._request_target()) or not _is_safe_v1_target(self.path):
+            self._discard_request_body(server.config.max_request_bytes)
+            logger.warning("rejected unsafe request target")
             self._send_not_found()
             return
         self._handle_messages()
 
     def _reject_unknown_method(self) -> None:
-        self._discard_request_body()
+        self._discard_request_body(self._relay_server().config.max_request_bytes)
         self._send_not_found()
 
     do_PUT = _reject_unknown_method
@@ -593,6 +668,12 @@ class RelayHandler(BaseHTTPRequestHandler):
     def _split_path(self) -> tuple[str, str]:
         path, _, query = self.path.partition("?")
         return path, query
+
+    def _request_target(self) -> str:
+        parts = self.requestline.split()
+        if len(parts) >= 2:
+            return parts[1]
+        return self.path
 
     def _relay_server(self) -> RelayServer:
         return cast("RelayServer", self.server)
@@ -639,90 +720,113 @@ class RelayHandler(BaseHTTPRequestHandler):
             logger.info("client disconnected while writing response")
 
     # ------------------------------------------------------------------ request body
-    def _read_request_body(self) -> bytes | None:
-        """读取入站请求体；chunked 会被解码成完整 bytes，供上游用 Content-Length 重发。"""
+    def _read_request_body(self, max_bytes: int) -> bytes:
+        """读取入站请求体（上限 max_bytes）；chunked 解码后用 Content-Length 重发上游。"""
         transfer_encoding = self.headers.get("Transfer-Encoding", "")
         encodings = [part.strip().lower() for part in transfer_encoding.split(",") if part.strip()]
         if encodings:
             if encodings[-1] != "chunked":
-                return None
+                raise _InvalidRequestBodyError("unsupported transfer encoding")
             try:
-                return self._read_chunked_body()
-            except (OSError, ValueError):
-                return None
+                return self._read_chunked_body(max_bytes)
+            except OSError as exc:
+                raise _InvalidRequestBodyError("failed to read chunked body") from exc
         raw_length = self.headers.get("Content-Length")
         if raw_length is None:
             return b""
         try:
             length = int(raw_length.strip())
         except ValueError:
-            return None
+            raise _InvalidRequestBodyError("invalid content length") from None
         if length < 0:
-            return None
+            raise _InvalidRequestBodyError("negative content length")
+        if length > max_bytes:
+            raise _BodyTooLargeError("content length exceeds cap")
         try:
             body = self.rfile.read(length)
-        except OSError:
-            return None
-        return body if len(body) == length else None
+        except OSError as exc:
+            raise _InvalidRequestBodyError("failed to read body") from exc
+        if len(body) != length:
+            raise _InvalidRequestBodyError("truncated body")
+        return body
 
-    def _read_chunked_body(self) -> bytes:
-        chunks: list[bytes] = []
+    def _read_chunked_body(self, max_bytes: int) -> bytes:
+        chunks = bytearray()
+        trailer_bytes = 0
         while True:
             size_line = self.rfile.readline(_MAX_CHUNK_LINE + 1)
             if not size_line or len(size_line) > _MAX_CHUNK_LINE:
-                raise ValueError("invalid chunk size line")
-            size = int(size_line.split(b";", 1)[0].strip(), 16)
+                raise _InvalidRequestBodyError("invalid chunk size line")
+            try:
+                size = int(size_line.split(b";", 1)[0].strip(), 16)
+            except ValueError:
+                raise _InvalidRequestBodyError("invalid chunk size") from None
             if size < 0:
-                raise ValueError("negative chunk size")
+                raise _InvalidRequestBodyError("negative chunk size")
             if size == 0:
                 while True:
                     trailer = self.rfile.readline(_MAX_CHUNK_LINE + 1)
                     if not trailer or trailer in (b"\r\n", b"\n"):
                         break
                     if len(trailer) > _MAX_CHUNK_LINE:
-                        raise ValueError("chunk trailer too long")
+                        raise _InvalidRequestBodyError("chunk trailer too long")
+                    trailer_bytes += len(trailer)
+                    if trailer_bytes > _MAX_TRAILER_BYTES:
+                        raise _InvalidRequestBodyError("chunk trailers too large")
                 break
+            if size > max_bytes - len(chunks):
+                raise _BodyTooLargeError("chunked body exceeds cap")
             data = self.rfile.read(size)
             if len(data) != size:
-                raise ValueError("truncated chunk")
+                raise _InvalidRequestBodyError("truncated chunk")
             if self.rfile.read(2) != b"\r\n":
-                raise ValueError("invalid chunk terminator")
-            chunks.append(data)
-        return b"".join(chunks)
+                raise _InvalidRequestBodyError("invalid chunk terminator")
+            chunks.extend(data)
+        return bytes(chunks)
 
-    def _discard_request_body(self) -> None:
-        """丢弃请求体：关闭连接前不留下未读数据，避免客户端收不到 401/404/429 响应。"""
-        self._read_request_body()
+    def _discard_request_body(self, max_bytes: int) -> None:
+        """有界丢弃请求体：小请求读完以便干净关闭；超限/非法不继续读，避免 OOM/挂起。"""
+        try:
+            self._read_request_body(max_bytes)
+        except _RequestBodyError:
+            pass
 
     # ------------------------------------------------------------------ messages
     def _handle_messages(self) -> None:
         server = self._relay_server()
         config = server.config
         self.close_connection = True
-        authorized = _authorized(self.headers, config.dummy_token)
-        if not authorized:
-            self._discard_request_body()
+        if not _authorized(self.headers, config.dummy_token):
+            self._discard_request_body(config.max_request_bytes)
             logger.warning("rejected unauthorized request to %s", self._split_path()[0])
             self._send_error_json(401, "authentication_error", "invalid api key")
             return
-        if server.state.exhausted():
-            self._discard_request_body()
-            logger.warning("rejected request: token budget exhausted")
-            self._send_error_json(429, "rate_limit_error", "token budget exhausted")
-            return
-        body = self._read_request_body()
-        if body is None:
-            self._send_error_json(400, "invalid_request_error", "invalid request body")
-            return
-        if not server.state.try_begin_request():
-            logger.warning("rejected request: token budget exhausted")
-            self._send_error_json(429, "rate_limit_error", "token budget exhausted")
-            return
-        recorder = _UsageRecorder(server.state)
-        try:
-            self._proxy_messages(body, recorder)
-        finally:
-            recorder.commit()
+        # 串行化上游请求：拿到 slot 后再复查预算并读请求体，避免并发请求同时按旧余额放行。
+        with server.state.upstream_slot():
+            if server.state.exhausted():
+                self._discard_request_body(config.max_request_bytes)
+                logger.warning("rejected request: token budget exhausted")
+                self._send_error_json(429, "rate_limit_error", "token budget exhausted")
+                return
+            try:
+                body = self._read_request_body(config.max_request_bytes)
+            except _BodyTooLargeError:
+                logger.warning("rejected oversized request body for %s", self._split_path()[0])
+                self._send_error_json(413, "request_too_large", "request body too large")
+                return
+            except _InvalidRequestBodyError:
+                logger.warning("rejected invalid request body for %s", self._split_path()[0])
+                self._send_error_json(400, "invalid_request_error", "invalid request body")
+                return
+            if not server.state.try_begin_request():
+                logger.warning("rejected request: token budget exhausted")
+                self._send_error_json(429, "rate_limit_error", "token budget exhausted")
+                return
+            recorder = _UsageRecorder(server.state)
+            try:
+                self._proxy_messages(body, recorder)
+            finally:
+                recorder.commit()
 
     def _upstream_request_headers(self, api_key: str) -> list[tuple[str, str]]:
         inbound = list(self.headers.items())
@@ -845,20 +949,34 @@ class RelayHandler(BaseHTTPRequestHandler):
             chunked=chunked,
         )
         parser = _SSEUsageParser(recorder.usage)
+        client_connected = True
         try:
-            # 先发响应头，再逐块转发；上游/客户端出错时直接断开，不发终止块，便于识别截断。
+            # 先发响应头，再逐块转发；客户端中途断开时继续读完上游，保证 usage 完整。
             self.send_response(status)
             for name, value in headers:
                 self.send_header(name, value)
             self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
+        except OSError:
+            client_connected = False
+            logger.info("client disconnected before SSE headers; draining upstream for usage")
+        try:
             while True:
                 chunk = response.read1(_COPY_CHUNK_SIZE)
                 if not chunk:
                     break
                 parser.feed(chunk)
-                self._write_stream_chunk(chunk, chunked=chunked)
+                if client_connected:
+                    try:
+                        self._write_stream_chunk(chunk, chunked=chunked)
+                    except OSError:
+                        # 客户端已经收不到后续数据；继续读完上游并喂解析器，避免少计 token。
+                        client_connected = False
+                        logger.info(
+                            "client disconnected during SSE (%s); draining upstream for usage",
+                            self._split_path()[0],
+                        )
             parser.close()
         except (OSError, http.client.HTTPException) as exc:
             logger.warning(
@@ -867,13 +985,13 @@ class RelayHandler(BaseHTTPRequestHandler):
                 type(exc).__name__,
             )
             return
-        # 先记 usage、再收尾响应：客户端读完整流时 /usage 已是最新。
+        # 先记 usage、再收尾响应：客户端读完整流时 /usage 已是最新；客户端已断开则不再收尾。
         tokens = recorder.commit()
-        try:
-            self._finish_stream(chunked=chunked)
-        except OSError:
-            logger.info("client disconnected while finishing stream")
-            return
+        if client_connected:
+            try:
+                self._finish_stream(chunked=chunked)
+            except OSError:
+                logger.info("client disconnected while finishing stream")
         logger.info("forwarded %s -> %s tokens=%s (stream)", self._split_path()[0], status, tokens)
 
 

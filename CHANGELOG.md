@@ -15,3 +15,4 @@
 - **2026-12-28** — 移除旧版 `scripts/daily-briefing/` 脚本、旧提示词及旧字数测试，内容生成改由新核心模块与新提示词承担；`pytest` 通过 `pyproject.toml` 的 `pythonpath=["."]` 导入 `briefing`。为什么：避免两套计数/提示词口径并存。
 - **2026-12-28** — `tag.yml` 在快照 tag 之外，为报告直推提交新增 `report-weekly-YYYY-MM-DD` / `report-daily-YYYY-MM-DD` 标签；`briefing.yml` 固定所有 Actions SHA、artifact 保留 90 天、生成与发布 job 的 secrets 分离。为什么：发布可追溯、密钥不进入 agent 运行环境。
 - **2026-12-28** — CI 增加 runtime 镜像构建与只读冒烟（`docker build` + 镜像内 Claude Code 版本/模块导入），使 Dockerfile/固定版本问题在 PR 阶段暴露；不调用模型、不接触 secrets。
+- **2026-12-28** — 按独立审查加固：中继只转发规范化 `/v1/...` 路径、请求体 32 MiB 上限、上游串行化与客户端中断后继续排空 SSE 计数；发布前先校验产物、缺失配置/超时/意外 git 错误也写失败标记；pipeline 修复日报可选字段（summary/extended）被初稿脏值覆盖的问题；workflow 增加 secrets 存在性 preflight、publish-setup 失败的 finalize 兜底与真实运行仅 main；解析器不再按 U+2028/U+2029 拆行；真实 key 临时文件移出 raw artifact 目录。

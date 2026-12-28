@@ -25,6 +25,7 @@ import os
 import secrets
 import socket
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -73,6 +74,27 @@ class AgentRun:
     error: str | None = None
 
 
+def _docker_env() -> dict[str, str]:
+    """Minimal environment for Docker CLI subprocesses (never the model key)."""
+    keep = (
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "DOCKER_HOST",
+        "DOCKER_CONFIG",
+        "XDG_RUNTIME_DIR",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "WINDIR",
+        "LANG",
+        "LC_ALL",
+    )
+    return {name: os.environ[name] for name in keep if name in os.environ}
+
+
 def _docker(args: list[str], *, timeout: float = 60) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["docker", *args],
@@ -82,6 +104,7 @@ def _docker(args: list[str], *, timeout: float = 60) -> subprocess.CompletedProc
         errors="replace",
         timeout=timeout,
         check=False,
+        env=_docker_env(),
     )
 
 
@@ -144,11 +167,19 @@ class Sandbox:
         self.relay_name = f"briefing-relay-{self.run_id}"
         self._dummy_token = f"dummy-{secrets.token_hex(16)}"
         self._relay_port = _free_local_port()
-        self._relay_env_file = self.run_dir / "relay.env"
+        # The key-bearing env file must never live under RAW_DIR (which is
+        # uploaded as an artifact): use a short-lived private temp directory.
+        self._relay_env_dir = Path(tempfile.mkdtemp(prefix="briefing-relay-"))
+        try:
+            os.chmod(self._relay_env_dir, 0o700)
+        except OSError:
+            pass
+        self._relay_env_file = self._relay_env_dir / "relay.env"
         self._relay_started = False
         self._network_created = False
         self._started = False
         self._counter = 0
+        self._agent_names: set[str] = set()
         self._usage: dict[str, Any] = {
             "max_tokens": max_tokens,
             "total_tokens": 0,
@@ -231,15 +262,15 @@ class Sandbox:
             "-m",
             "briefing.relay",
         ]
+        self._relay_started = True
         try:
             result = _docker(args)
             if result.returncode != 0:
                 raise SandboxError(
                     f"无法启动中继容器: {result.stderr.strip()[-800:]}"
                 )
-            self._relay_started = True
         finally:
-            self._safe_unlink(self._relay_env_file)
+            self._cleanup_env_dir()
 
         deadline = time.monotonic() + 45
         last_error = ""
@@ -262,13 +293,27 @@ class Sandbox:
 
     def close(self) -> None:
         self._started = False
+        for name in list(self._agent_names):
+            try:
+                _docker(["rm", "-f", name], timeout=15)
+            except Exception:
+                pass
+            self._agent_names.discard(name)
         if self._relay_started:
-            _docker(["rm", "-f", self.relay_name], timeout=20)
-            self._relay_started = False
+            try:
+                _docker(["rm", "-f", self.relay_name], timeout=20)
+            except Exception:
+                pass
+            finally:
+                self._relay_started = False
         if self._network_created:
-            _docker(["network", "rm", self.network], timeout=20)
-            self._network_created = False
-        self._safe_unlink(self._relay_env_file)
+            try:
+                _docker(["network", "rm", self.network], timeout=20)
+            except Exception:
+                pass
+            finally:
+                self._network_created = False
+        self._cleanup_env_dir()
 
     @staticmethod
     def _safe_unlink(path: Path) -> None:
@@ -276,6 +321,13 @@ class Sandbox:
             path.unlink()
         except FileNotFoundError:
             pass
+        except OSError:
+            pass
+
+    def _cleanup_env_dir(self) -> None:
+        self._safe_unlink(self._relay_env_file)
+        try:
+            self._relay_env_dir.rmdir()
         except OSError:
             pass
 
@@ -303,6 +355,7 @@ class Sandbox:
         stdout_path = self.raw_dir / f"{self._counter:02d}-{safe_phase}.stdout.jsonl"
         stderr_path = self.raw_dir / f"{self._counter:02d}-{safe_phase}.stderr.log"
         agent_name = f"briefing-agent-{self.run_id}-{self._counter}"
+        self._agent_names.add(agent_name)
         before = self.usage()
         args = self._agent_args(
             agent_name=agent_name,
@@ -311,27 +364,37 @@ class Sandbox:
         start = time.monotonic()
         timed_out = False
         exit_code: int | None = None
-        with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
-            proc = subprocess.Popen(
-                args,
-                stdout=stdout_file,
-                stderr=stderr_file,
-                stdin=subprocess.DEVNULL,
-            )
-            try:
-                exit_code = proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _docker(["kill", agent_name], timeout=15)
+        try:
+            with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
+                proc = subprocess.Popen(
+                    args,
+                    stdout=stdout_file,
+                    stderr=stderr_file,
+                    stdin=subprocess.DEVNULL,
+                    env=_docker_env(),
+                )
                 try:
-                    exit_code = proc.wait(timeout=15)
+                    exit_code = proc.wait(timeout=timeout)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
-                    exit_code = None
+                    timed_out = True
+                    try:
+                        _docker(["kill", agent_name], timeout=15)
+                    except Exception:
+                        pass
+                    try:
+                        exit_code = proc.wait(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        exit_code = None
+        finally:
+            # Always remove the container; also covers KeyboardInterrupt,
+            # Popen failure and force-removal after timeout.
+            try:
+                _docker(["rm", "-f", agent_name], timeout=15)
+            except Exception:
+                pass
+            self._agent_names.discard(agent_name)
         duration = time.monotonic() - start
-        # Ensure a timed-out/force-removed container is really gone.
-        if timed_out:
-            _docker(["rm", "-f", agent_name], timeout=15)
         after = self.usage()
         delta = int(after.get("total_tokens", 0)) - int(before.get("total_tokens", 0))
         requests_delta = int(after.get("requests", 0)) - int(before.get("requests", 0))

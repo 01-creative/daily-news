@@ -6,6 +6,8 @@ import http.client
 import json
 import os
 import re
+import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -93,6 +95,40 @@ def http_request(
         return HttpResponse(status=response.status, headers=response.getheaders(), body=payload)
     finally:
         conn.close()
+
+
+def raw_post(
+    base_url: str,
+    request_target: str,
+    *,
+    headers: dict[str, str],
+    body: bytes = b"",
+    timeout: float = 10.0,
+) -> tuple[int, bytes]:
+    """用原始 socket 发送任意请求目标（用于路径校验对抗用例），返回 (status, body)。"""
+    parts = urlsplit(base_url)
+    assert parts.hostname is not None and parts.port is not None
+    sock = socket.create_connection((parts.hostname, parts.port), timeout=timeout)
+    lines = [f"POST {request_target} HTTP/1.1", f"Host: {parts.hostname}:{parts.port}"]
+    for name, value in headers.items():
+        lines.append(f"{name}: {value}")
+    lines.append(f"Content-Length: {len(body)}")
+    lines.append("Connection: close")
+    request_bytes = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1") + body
+    received = bytearray()
+    try:
+        sock.sendall(request_bytes)
+        while True:
+            piece = sock.recv(65_536)
+            if not piece:
+                break
+            received.extend(piece)
+    finally:
+        sock.close()
+    head, sep, rest = bytes(received).partition(b"\r\n\r\n")
+    assert sep, f"malformed HTTP response: {bytes(received)[:300]!r}"
+    status_line = head.split(b"\r\n", 1)[0]
+    return int(status_line.split(b" ", 2)[1]), rest
 
 
 def bearer_headers(token: str = DUMMY_TOKEN, **extra: str) -> dict[str, str]:
@@ -400,6 +436,7 @@ def start_relay(upstream: FakeUpstream) -> Iterator[RelayStarter]:
         max_tokens: int = 3_000_000,
         base_path: str = "",
         upstream_timeout: float = 5.0,
+        max_request_bytes: int = 32 * 1024 * 1024,
     ) -> RelayInstance:
         config = RelayConfig(
             upstream_base_url=upstream.url + base_path,
@@ -409,6 +446,7 @@ def start_relay(upstream: FakeUpstream) -> Iterator[RelayStarter]:
             host="127.0.0.1",
             port=0,
             upstream_timeout=upstream_timeout,
+            max_request_bytes=max_request_bytes,
         )
         server = RelayServer(config)
         thread = _start_server(server)
@@ -437,6 +475,7 @@ def test_config_defaults_and_env_overrides() -> None:
     assert defaults.host == "0.0.0.0"
     assert defaults.port == 8787
     assert defaults.upstream_timeout == 300.0
+    assert defaults.max_request_bytes == 32 * 1024 * 1024
     assert REAL_KEY not in repr(defaults)
     assert DUMMY_TOKEN not in repr(defaults)
 
@@ -450,6 +489,7 @@ def test_config_defaults_and_env_overrides() -> None:
             "RELAY_HOST": "",
             "RELAY_PORT": "",
             "RELAY_UPSTREAM_TIMEOUT": "",
+            "RELAY_MAX_REQUEST_BYTES": "",
         }
     )
     assert fallbacks == defaults
@@ -463,6 +503,7 @@ def test_config_defaults_and_env_overrides() -> None:
             "RELAY_HOST": "127.0.0.1",
             "RELAY_PORT": "8788",
             "RELAY_UPSTREAM_TIMEOUT": "1.5",
+            "RELAY_MAX_REQUEST_BYTES": "4096",
         }
     )
     assert overridden.upstream_base_url == "http://127.0.0.1:9999/anthropic/"
@@ -470,6 +511,7 @@ def test_config_defaults_and_env_overrides() -> None:
     assert overridden.host == "127.0.0.1"
     assert overridden.port == 8788
     assert overridden.upstream_timeout == 1.5
+    assert overridden.max_request_bytes == 4096
 
 
 @pytest.mark.parametrize(
@@ -487,6 +529,9 @@ def test_config_defaults_and_env_overrides() -> None:
         ({"RELAY_PORT": "-1"}, "RELAY_PORT"),
         ({"RELAY_UPSTREAM_TIMEOUT": "0"}, "RELAY_UPSTREAM_TIMEOUT"),
         ({"RELAY_UPSTREAM_TIMEOUT": "fast"}, "RELAY_UPSTREAM_TIMEOUT"),
+        ({"RELAY_MAX_REQUEST_BYTES": "0"}, "RELAY_MAX_REQUEST_BYTES"),
+        ({"RELAY_MAX_REQUEST_BYTES": "-1"}, "RELAY_MAX_REQUEST_BYTES"),
+        ({"RELAY_MAX_REQUEST_BYTES": "big"}, "RELAY_MAX_REQUEST_BYTES"),
         ({"RELAY_UPSTREAM_BASE_URL": "not a url"}, "RELAY_UPSTREAM_BASE_URL"),
         ({"RELAY_UPSTREAM_BASE_URL": "ftp://example.test"}, "RELAY_UPSTREAM_BASE_URL"),
         (
@@ -765,6 +810,97 @@ def test_other_v1_paths_are_forwarded_without_inventing_usage(
     assert state["last_request_tokens"] == 0
 
 
+@pytest.mark.parametrize(
+    "target",
+    [
+        "/v1/messages?beta=true",
+        "/v1/messages/count_tokens?beta=true",
+        "/v1/models/v4.1?beta=true&x=a%20b",
+        "/v1/other_safe-path?x=1",
+    ],
+)
+def test_safe_v1_targets_still_forward_with_query_preserved(
+    upstream: FakeUpstream, start_relay: RelayStarter, target: str
+) -> None:
+    upstream.responder = json_responder(200, {"ok": True})
+    relay = start_relay(base_path="/anthropic")
+    response = relay.request("POST", target, headers=bearer_headers(), body=message_body())
+    assert response.status == 200
+    recorded = upstream.recorded()
+    assert len(recorded) == 1
+    assert recorded[0].path == "/anthropic" + target
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "/v1/../../user/balance",
+        "/v1/../user/balance",
+        "/v1/./messages",
+        "/v1/messages/../../user/balance",
+        "/v1/messages/..",
+        "/v1/messages/.",
+        "/v1/messages/..;/user/balance",
+        "/v1//messages",
+        "/v1/messages/",
+        "/v1/",
+        "/v1",
+        "/v2/messages",
+        "/v1/messages/%2e%2e/user/balance",
+        "/v1/%2e%2e/%2e%2e/user/balance",
+        "/v1/messages/..%2f..%2fuser/balance",
+        "/v1/messages/%2e%2e%2f%2e%2e%2fuser/balance",
+        "/v1/%252e%252e/user/balance",
+        "/v1/messages/%5c..%5cuser/balance",
+        "/v1/messages%00",
+        "/v1/messages\\..\\..\\user\\balance",
+        "/v1/messages?x=a\\b",
+        "/v1/messages\x01",
+        "/v1/messages\x7f",
+        "/v1/messages#fragment",
+        "/v1/messages?beta=true#fragment",
+        "/v1/messages?x=1\x7f",
+        "http://127.0.0.1/v1/messages",
+        "//evil.example/v1/messages",
+        "//v1/messages",
+        "*",
+    ],
+)
+def test_unsafe_targets_are_rejected_with_404_before_auth_or_proxy(
+    upstream: FakeUpstream, start_relay: RelayStarter, target: str
+) -> None:
+    relay = start_relay()
+    status, body = raw_post(
+        relay.base_url, target, headers=bearer_headers(), body=message_body()
+    )
+    assert status == 404
+    payload = json.loads(body.decode("utf-8"))
+    assert payload == {
+        "type": "error",
+        "error": {"type": "not_found_error", "message": "not found"},
+    }
+    assert upstream.recorded() == []
+    assert relay.usage()["requests"] == 0
+    assert DUMMY_TOKEN.encode() not in body
+    assert REAL_KEY.encode() not in body
+
+
+def test_unsafe_target_is_rejected_before_auth(
+    upstream: FakeUpstream, start_relay: RelayStarter
+) -> None:
+    relay = start_relay()
+    status, body = raw_post(
+        relay.base_url,
+        "/v1/../../user/balance",
+        headers={"Content-Type": "application/json"},
+        body=message_body(),
+    )
+    assert status == 404  # 不是 401：路径校验先于鉴权
+    assert json.loads(body)["error"]["type"] == "not_found_error"
+    assert upstream.recorded() == []
+    assert relay.usage()["requests"] == 0
+
+
 def test_chunked_request_body_is_decoded_and_sent_with_content_length(
     upstream: FakeUpstream, start_relay: RelayStarter
 ) -> None:
@@ -799,6 +935,74 @@ def test_chunked_request_body_is_decoded_and_sent_with_content_length(
     assert recorded[0].header("content-length") == str(len(expected))
     assert recorded[0].header("transfer-encoding") is None
     assert recorded[0].path == "/v1/messages?beta=true"
+
+
+def test_request_body_cap_allows_exact_limit_and_rejects_oversized_length(
+    upstream: FakeUpstream, start_relay: RelayStarter
+) -> None:
+    upstream.responder = json_responder(200, {"usage": {"input_tokens": 1, "output_tokens": 1}})
+    body = b'{"x":1}'  # 7 bytes
+    relay = start_relay(max_request_bytes=len(body))
+
+    exact = relay.request("POST", "/v1/messages", headers=bearer_headers(), body=body)
+    assert exact.status == 200
+    assert len(upstream.recorded()) == 1
+
+    # 只发送超过上限的 Content-Length 头，不发送 body：relay 必须在读取前就 413，不能阻塞/等待。
+    conn = http.client.HTTPConnection(relay.host, relay.port, timeout=10)
+    try:
+        conn.putrequest("POST", "/v1/messages")
+        conn.putheader("Authorization", f"Bearer {DUMMY_TOKEN}")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Content-Length", str(len(body) + 1))
+        conn.endheaders()
+        response = conn.getresponse()
+        payload = response.read()
+        assert response.status == 413
+    finally:
+        conn.close()
+
+    assert json.loads(payload) == {
+        "type": "error",
+        "error": {"type": "request_too_large", "message": "request body too large"},
+    }
+    assert response.getheader("Content-Type") == "application/json"
+    assert DUMMY_TOKEN.encode() not in payload
+    assert REAL_KEY.encode() not in payload
+    assert len(upstream.recorded()) == 1
+    state = relay.usage()
+    assert state["requests"] == 1
+    assert state["total_tokens"] == 2
+    assert state["last_request_tokens"] == 2
+
+
+def test_request_body_cap_rejects_oversized_chunked_body_before_reading_it(
+    upstream: FakeUpstream, start_relay: RelayStarter
+) -> None:
+    relay = start_relay(max_request_bytes=64)
+    conn = http.client.HTTPConnection(relay.host, relay.port, timeout=10)
+    try:
+        conn.putrequest("POST", "/v1/messages")
+        conn.putheader("Authorization", f"Bearer {DUMMY_TOKEN}")
+        conn.putheader("Content-Type", "application/json")
+        conn.putheader("Transfer-Encoding", "chunked")
+        conn.endheaders()
+        conn.send(b"20\r\n" + b"x" * 32 + b"\r\n")  # 32 bytes，未超限
+        conn.send(b"30\r\n")  # 声明 48 字节；32 + 48 > 64；不发送该块数据
+        response = conn.getresponse()
+        payload = response.read()
+    finally:
+        conn.close()
+
+    assert response.status == 413
+    assert json.loads(payload) == {
+        "type": "error",
+        "error": {"type": "request_too_large", "message": "request body too large"},
+    }
+    assert upstream.recorded() == []
+    state = relay.usage()
+    assert state["requests"] == 0
+    assert state["total_tokens"] == 0
 
 
 def test_upstream_error_status_and_body_pass_through(
@@ -1053,6 +1257,107 @@ def test_sse_forwards_first_event_before_upstream_finishes(
     assert state["last_request_tokens"] == 15
 
 
+def test_aborted_sse_client_still_counts_full_output(
+    upstream: FakeUpstream, start_relay: RelayStarter
+) -> None:
+    first_event = anthropic_stream_events(input_tokens=10, output_tokens=1)[0]
+    # 足够大的正文使 relay 向已断开的客户端写入时必然失败；随后才是多段 usage 与结束事件。
+    filler = b"".join(
+        sse_event(
+            "content_block_delta",
+            {
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "x" * 40_000},
+            },
+        )
+        for _ in range(40)
+    )
+    tail = b"".join(
+        [
+            sse_event(
+                "message_delta",
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": None},
+                    "usage": {"output_tokens": 400},
+                },
+            ),
+            sse_event(
+                "message_delta",
+                {
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn"},
+                    "usage": {"output_tokens": 1000},
+                },
+            ),
+            sse_event("message_stop", {"type": "message_stop"}),
+        ]
+    )
+    release = threading.Event()
+
+    def respond(handler: BaseHTTPRequestHandler, request: RecordedRequest) -> None:
+        start_chunked_sse(handler)
+        write_chunk(handler, first_event)
+        release.wait(timeout=20)
+        try:
+            for offset in range(0, len(filler), 32_768):
+                write_chunk(handler, filler[offset : offset + 32_768])
+            write_chunk(handler, tail)
+            end_chunked(handler)
+        except OSError:
+            # 旧实现可能在中途关掉上游；测试断言会暴露其少计。
+            pass
+
+    upstream.responder = respond
+    relay = start_relay()
+    payload = message_body(stream=True)
+    request_bytes = (
+        "POST /v1/messages?beta=true HTTP/1.1\r\n"
+        f"Host: {relay.host}:{relay.port}\r\n"
+        f"Authorization: Bearer {DUMMY_TOKEN}\r\n"
+        "Content-Type: application/json\r\n"
+        f"Content-Length: {len(payload)}\r\n"
+        "Connection: close\r\n"
+        "\r\n"
+    ).encode("ascii") + payload
+
+    sock = socket.create_connection((relay.host, relay.port), timeout=10)
+    received = bytearray()
+    try:
+        sock.sendall(request_bytes)
+        while True:
+            if b"event: message_start" in received:
+                after_start = received.split(b"event: message_start", 1)[1]
+                if b"\n\n" in after_start:
+                    break
+            piece = sock.recv(4096)
+            if not piece:
+                break
+            received.extend(piece)
+        # 用 RST 关闭客户端，确保 relay 后续向客户端写入会失败（而不是被内核缓冲吸收）。
+        try:
+            linger = struct.pack("hh", 1, 0) if os.name == "nt" else struct.pack("ii", 1, 0)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+        except OSError:
+            pass
+    finally:
+        sock.close()
+        release.set()
+
+    assert b"event: message_start" in received, f"no first SSE event: {bytes(received)[:500]!r}"
+    # 等 relay 排空上游并只提交一次 usage；旧实现会在写客户端失败时提前提交（约 11）。
+    deadline = time.monotonic() + 10
+    state = relay.usage()
+    while time.monotonic() < deadline and state["last_request_tokens"] == 0:
+        time.sleep(0.02)
+        state = relay.usage()
+    assert state["requests"] == 1
+    assert state["total_tokens"] == 1010
+    assert state["last_request_tokens"] == 1010
+    assert state["by_kind"] == by_kind(input_tokens=10, output_tokens=1000)
+
+
 def test_malformed_sse_usage_records_zero_and_later_requests_continue(
     upstream: FakeUpstream, start_relay: RelayStarter
 ) -> None:
@@ -1232,6 +1537,69 @@ def test_concurrent_requests_are_all_accounted(
     assert state["last_request_tokens"] == 10
     assert state["by_kind"] == by_kind(input_tokens=72, output_tokens=48)
     assert state["exhausted"] is False
+
+
+def test_concurrent_requests_are_serialized_without_budget_overshoot(
+    upstream: FakeUpstream, start_relay: RelayStarter
+) -> None:
+    call_count = 8
+    upstream.responder = delayed_json_responder(
+        {"usage": {"input_tokens": 30, "output_tokens": 20}}, delay=0.03
+    )
+    relay = start_relay(max_tokens=100)
+    barrier = threading.Barrier(call_count)
+    statuses: list[int | None] = [None] * call_count
+    errors: list[Exception] = []
+    observed_totals: list[int] = []
+    stop_monitor = threading.Event()
+
+    def worker(index: int) -> None:
+        try:
+            barrier.wait(timeout=5)
+            response = relay.request(
+                "POST", "/v1/messages", headers=bearer_headers(), body=message_body()
+            )
+            statuses[index] = response.status
+            if response.status == 429:
+                assert response.json() == {
+                    "type": "error",
+                    "error": {"type": "rate_limit_error", "message": "token budget exhausted"},
+                }
+        except Exception as exc:
+            errors.append(exc)
+
+    def monitor() -> None:
+        while not stop_monitor.is_set():
+            try:
+                observed_totals.append(int(relay.usage()["total_tokens"]))
+            except Exception:
+                return
+            time.sleep(0.005)
+
+    watched = threading.Thread(target=monitor, daemon=True)
+    watched.start()
+    threads = [threading.Thread(target=worker, args=(index,)) for index in range(call_count)]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+    finally:
+        stop_monitor.set()
+        watched.join(timeout=5)
+
+    assert errors == []
+    assert all(not thread.is_alive() for thread in threads)
+    assert statuses.count(200) == 2
+    assert statuses.count(429) == 6
+    assert max(observed_totals, default=0) <= 100
+    state = relay.usage()
+    assert state["requests"] == 2
+    assert state["total_tokens"] == 100
+    assert state["last_request_tokens"] == 50
+    assert state["exhausted"] is True
+    assert state["by_kind"] == by_kind(input_tokens=60, output_tokens=40)
+    assert len(upstream.recorded()) == 2
 
 
 # --------------------------------------------------------------------------- upstream failures

@@ -523,6 +523,57 @@ def test_parse_stream_json_rejects_non_string_input() -> None:
         parse_stream_json(b'{"type": "result"}')  # type: ignore[arg-type]
 
 
+def test_parse_stream_json_preserves_unicode_line_separators_in_result_json() -> None:
+    report = {
+        "summary": "第一行\u2028第二行\u2029第三行",
+        "vulnerabilities": {"items": [], "empty_note": "今日无新增"},
+        "papers": {"items": [], "empty_note": "无论文"},
+        "news_ctf": {"items": [], "empty_note": "无资讯"},
+    }
+    result_text = json.dumps(report, ensure_ascii=False)
+    # Node's JSON.stringify emits U+2028/U+2029 raw inside JSON strings; they
+    # must not be treated as JSONL line boundaries.
+    assert "\u2028" in result_text and "\u2029" in result_text
+
+    events = [_init(), _result(result_text)]
+    for text in (_jsonl(*events), _jsonl(*events).replace("\n", "\r\n")):
+        session = parse_stream_json(text)
+
+        assert session.parse_errors == 0
+        assert len(session.events) == 2
+        assert session.has_result is True
+        assert session.is_error is False
+        assert session.result_text == result_text
+        assert session.structured_output == report
+
+
+def test_parse_stream_json_preserves_unicode_line_separators_in_tool_results() -> None:
+    tool_output = "heading\u2028row-1\u2029row-2"
+    events = [
+        _init(),
+        _assistant(
+            [
+                {"type": "text", "text": "分析\u2028继续"},
+                _tool_use("t1", "Bash", {"command": "cat /tmp/out"}),
+            ]
+        ),
+        _user([_tool_result("t1", tool_output)], meta=_meta("t1")),
+        _result("done"),
+    ]
+
+    session = parse_stream_json(_jsonl(*events))
+
+    assert session.parse_errors == 0
+    assert session.events == events
+    assert len(session.tool_calls) == 1
+    call = session.tool_calls[0]
+    assert call.name == "Bash"
+    assert call.result_text == tool_output
+    assert call.is_error is False
+    assert call.permission_decision == "accept"
+    assert session.result_text == "done"
+
+
 # ---------------------------------------------------------------------------
 # extract_json_object
 # ---------------------------------------------------------------------------

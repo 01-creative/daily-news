@@ -11,6 +11,9 @@ from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
+
+import requests
 
 from briefing.config import ConfigError, UpdateConfig, load_update_config
 from briefing.pipeline import GenerationError, generate_report
@@ -40,6 +43,52 @@ def _parse_now(raw: str | None) -> datetime:
     if value.tzinfo is None:
         value = value.replace(tzinfo=UTC)
     return value
+
+
+def _env_optional_bool(name: str) -> bool | None:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return None
+    if raw in {"1", "true", "yes"}:
+        return True
+    if raw in {"0", "false", "no"}:
+        return False
+    return None
+
+
+def _workflow_run_url() -> str:
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").strip()
+    if repo and run_id:
+        return f"{server}/{repo}/actions/runs/{run_id}"
+    return ""
+
+
+def _report_exists_on_main(repo: str, token: str, repo_rel_path: str) -> bool | None:
+    """Return True/False for report presence on main; None when unknown."""
+    url = (
+        f"https://api.github.com/repos/{repo}/contents/"
+        f"{quote(repo_rel_path, safe='/')}?ref=main"
+    )
+    try:
+        response = requests.get(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "daily-news-briefing",
+            },
+            timeout=20,
+        )
+    except requests.RequestException:
+        return None
+    if response.status_code == 200:
+        return True
+    if response.status_code == 404:
+        return False
+    return None
 
 
 def _write_github_output(values: dict[str, str]) -> None:
@@ -92,6 +141,10 @@ def command_plan(args: argparse.Namespace) -> int:
     except ConfigError as exc:
         raise PlanError(str(exc)) from None
     now = _parse_now(args.now)
+    real_run = not args.dry_run
+    ref = os.environ.get("GITHUB_REF", "").strip()
+    if real_run and ref and ref != "refs/heads/main":
+        raise PlanError("真实发布只能从 main 触发；分支运行请使用 dry_run=true")
     target: date | None = None
     if args.publish_date:
         try:
@@ -103,9 +156,11 @@ def command_plan(args: argparse.Namespace) -> int:
         except ValueError as exc:
             raise PlanError(str(exc)) from None
     else:
-        base = latest_plan(now, cfg)
+        try:
+            base = latest_plan(now, cfg)
+        except ValueError as exc:
+            raise PlanError(str(exc)) from None
 
-    real_run = not args.dry_run
     if real_run and now < base.start_at:
         raise PlanError(
             f"{base.report_id} 尚未到开始生成时间 {base.start_at.isoformat()}，拒绝提前生成"
@@ -120,7 +175,9 @@ def command_plan(args: argparse.Namespace) -> int:
         token = os.environ.get("GH_TOKEN", "").strip() or os.environ.get(
             "GITHUB_TOKEN", ""
         ).strip()
-        if repo and token:
+        if repo and not token:
+            state_load_error = "已设置 GITHUB_REPOSITORY 但缺少 GH_TOKEN/GITHUB_TOKEN"
+        elif repo and token:
             try:
                 state = StateStore(repo=repo, token=token).load()
             except StateError as exc:
@@ -138,6 +195,18 @@ def command_plan(args: argparse.Namespace) -> int:
         action, skip_reason = "skip", "failed_state"
     else:
         action, skip_reason = "generate", None
+
+    if action == "generate":
+        missing: list[str] = []
+        if _env_optional_bool("HAS_MODEL_KEY") is False:
+            missing.append("ANTHROPIC_AUTH_TOKEN")
+        if real_run:
+            if _env_optional_bool("HAS_PUSH_TOKEN") is False:
+                missing.append("BRIEFING_PUSH_TOKEN")
+            if _env_optional_bool("HAS_FEISHU_WEBHOOK") is False:
+                missing.append("FEISHU_WEBHOOK")
+        if missing:
+            raise PlanError("缺少本次运行所需的 Actions secrets: " + ", ".join(missing))
 
     payload = _plan_payload(
         cfg=cfg,
@@ -239,6 +308,62 @@ def command_publish(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_mark_failed(args: argparse.Namespace) -> int:
+    """Fallback marker for failures before the publish step; skips if archived."""
+    plan = _read_plan(args)
+    if plan.get("action") != "generate" or plan.get("dry_run") is True:
+        print(
+            f"plan action={plan.get('action')!r} dry_run={plan.get('dry_run')!r}; "
+            "no failure marker needed"
+        )
+        return 0
+    try:
+        report_type = str(plan["report_type"])
+        publish_date = date.fromisoformat(str(plan["publish_date"]))
+        report_id = str(plan["report_id"])
+    except (KeyError, ValueError) as exc:
+        raise PlanError(f"plan 字段不完整或格式错误: {exc}") from None
+    report_dir = {"weekly": "ctf-training/周报", "daily": "ctf-training/日报"}.get(
+        report_type
+    )
+    if report_dir is None:
+        raise PlanError(f"不支持的 report_type: {report_type!r}")
+
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    token = os.environ.get("BRIEFING_PUSH_TOKEN", "").strip()
+    if not repo or not token:
+        raise PlanError("mark-failed 需要 GITHUB_REPOSITORY 与 BRIEFING_PUSH_TOKEN")
+    report_rel = f"{report_dir}/{publish_date.isoformat()}.md"
+    exists = _report_exists_on_main(repo, token, report_rel)
+    if exists is True:
+        print(f"{report_rel} 已存在于 main，无需失败标记")
+        return 0
+
+    stage = args.stage
+    if stage is None:
+        generate_result = os.environ.get("GENERATE_RESULT", "").strip()
+        stage = "generate" if generate_result and generate_result != "success" else "publish"
+    if stage not in {"generate", "publish"}:
+        raise PlanError(f"不支持的 stage: {stage!r}")
+    reason = args.reason or "工作流在生成或发布步骤失败（详见 workflow run）"
+    try:
+        StateStore(repo=repo, token=token).record_failure(
+            report_id,
+            report_type=report_type,
+            publish_date=publish_date.isoformat(),
+            stage=stage,
+            reason=reason,
+            workflow_run_url=_workflow_run_url() or None,
+        )
+    except StateError as exc:
+        raise PlanError(f"写入失败标记失败: {exc}") from None
+    print(
+        f"记录失败标记 report_id={report_id} stage={stage}; "
+        f"report_on_main={'unknown' if exists is None else 'false'}"
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m briefing",
@@ -272,6 +397,12 @@ def build_parser() -> argparse.ArgumentParser:
     publish.add_argument("--generate-result", default=None)
     publish.add_argument("--receipt", default=None)
     publish.set_defaults(func=command_publish)
+
+    mark = sub.add_parser("mark-failed", help="record a fallback failure marker")
+    mark.add_argument("--plan-file", default=None)
+    mark.add_argument("--stage", choices=["generate", "publish"], default=None)
+    mark.add_argument("--reason", default=None)
+    mark.set_defaults(func=command_mark_failed)
     return parser
 
 

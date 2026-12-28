@@ -151,16 +151,21 @@ def _git(
 ) -> subprocess.CompletedProcess[str]:
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"
-    cp = subprocess.run(
-        ["git", "-C", str(repo_root), *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        env=env,
-        check=False,
-    )
+    try:
+        cp = subprocess.run(
+            ["git", "-C", str(repo_root), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=env,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise PublishError(f"git {' '.join(args)} 超时（{timeout:g}s）") from None
+    except OSError as exc:
+        raise PublishError(f"git {' '.join(args)} 无法执行: {exc}") from None
     if cp.returncode != 0:
         raise PublishError(
             f"git {' '.join(args)} 失败（exit {cp.returncode}）: "
@@ -194,7 +199,8 @@ def _safe_target(repo_root: Path, repo_rel: str) -> Path:
     current = repo_root
     for part in Path(repo_rel).parts:
         current = current / part
-        if current.exists() and current.is_symlink():
+        # 只看 is_symlink：悬挂符号链接 exists() 为 False，但同样必须拒绝。
+        if current.is_symlink():
             raise PublishError(f"仓库目标路径包含符号链接: {repo_rel}")
     return target
 
@@ -279,16 +285,21 @@ def commit_artifact(
     )
     push_error: PublishError | None = None
     for attempt in range(2):
-        cp = subprocess.run(
-            ["git", "-C", str(repo_root), "push", "origin", "HEAD:main"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-            check=False,
-        )
+        try:
+            cp = subprocess.run(
+                ["git", "-C", str(repo_root), "push", "origin", "HEAD:main"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise PublishError("git push 超时（180s）") from None
+        except OSError as exc:
+            raise PublishError(f"git push 无法执行: {exc}") from None
         if cp.returncode == 0:
             push_error = None
             break
@@ -301,12 +312,16 @@ def commit_artifact(
                 _git(repo_root, ["fetch", "origin", "main"])
                 _git(repo_root, ["rebase", "origin/main"])
             except PublishError:
-                subprocess.run(
-                    ["git", "-C", str(repo_root), "rebase", "--abort"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
+                try:
+                    subprocess.run(
+                        ["git", "-C", str(repo_root), "rebase", "--abort"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=60,
+                    )
+                except (subprocess.TimeoutExpired, OSError):
+                    pass  # 清理失败不覆盖原始 git 错误
                 raise
     if push_error is not None:
         raise push_error
@@ -391,10 +406,26 @@ def run_publish(
 ) -> PublishResult:
     """Execute the publish job.  Raises PublishError on any unrecoverable failure."""
     env = env if env is not None else os.environ
+    if plan.get("action") != "generate":
+        raise PublishError(
+            f"plan.action 必须为 'generate' 才能发布（实际为 {plan.get('action')!r}）"
+        )
     report_type, publish_date, publish_at, report_id = _plan_basics(plan)
     if plan.get("dry_run") is True:
         raise PublishError("dry-run 不应进入发布步骤")
     token, repo, run_url, webhook = _gha_env(env)
+
+    def mark_publish_failure(reason: str) -> bool:
+        return _mark_failed(
+            env=env,
+            report_type=report_type,
+            publish_date=publish_date,
+            report_id=report_id,
+            stage="publish",
+            reason=reason,
+            run_url=run_url,
+        )
+
     if generate_result != "success":
         marked = _mark_failed(
             env=env,
@@ -408,11 +439,14 @@ def run_publish(
         suffix = "并已记录失败标记" if marked else "（未能记录失败标记）"
         raise PublishError(f"生成阶段失败，未发布{suffix}")
     if not webhook:
+        # 现在还有 token+repo 可写状态，先记录再抛错；finalizer 仍会兜底。
+        mark_publish_failure("未配置 FEISHU_WEBHOOK（发布配置缺失）")
         raise PublishError("未配置 FEISHU_WEBHOOK")
     if not token or not repo:
+        # 缺 GitHub 凭据/仓库时无法写状态（_mark_failed 也依赖二者）；finalizer 兜底。
         raise PublishError("缺少 BRIEFING_PUSH_TOKEN 或 GITHUB_REPOSITORY")
 
-    waited = wait_until_publish_time(publish_at, now_fn=now_fn, sleep_fn=sleep_fn)
+    # 先校验产物并扫描密钥，再等待发布时间：无效产物应尽快失败并立即记录失败状态。
     try:
         validate_artifact(artifact_dir, report_type=report_type, publish_date=publish_date)
         scan_files_for_secrets(
@@ -420,27 +454,16 @@ def run_publish(
             exact_values=(token, webhook),
         )
     except SecretLeakError:
-        _mark_failed(
-            env=env,
-            report_type=report_type,
-            publish_date=publish_date,
-            report_id=report_id,
-            stage="publish",
-            reason="发布前密钥扫描失败（详见 workflow run）",
-            run_url=run_url,
-        )
+        mark_publish_failure("发布前密钥扫描失败（详见 workflow run）")
         raise PublishError("发布前密钥扫描失败，已中止且未提交") from None
     except PublishError:
-        _mark_failed(
-            env=env,
-            report_type=report_type,
-            publish_date=publish_date,
-            report_id=report_id,
-            stage="publish",
-            reason="发布产物校验失败（详见 workflow run）",
-            run_url=run_url,
-        )
+        mark_publish_failure("发布产物校验失败（详见 workflow run）")
         raise
+    except Exception:
+        mark_publish_failure("发布产物校验失败（详见 workflow run）")
+        raise PublishError("发布产物校验失败，已中止且未提交") from None
+
+    waited = wait_until_publish_time(publish_at, now_fn=now_fn, sleep_fn=sleep_fn)
 
     try:
         git_result = commit_artifact(
@@ -450,17 +473,11 @@ def run_publish(
             publish_date=publish_date,
             run_url=run_url or None,
         )
-    except PublishError:
-        _mark_failed(
-            env=env,
-            report_type=report_type,
-            publish_date=publish_date,
-            report_id=report_id,
-            stage="publish",
-            reason="Git 提交/推送失败（详见 workflow run）",
-            run_url=run_url,
-        )
-        raise
+    except Exception as exc:
+        mark_publish_failure("Git 提交/推送失败（详见 workflow run）")
+        if isinstance(exc, PublishError):
+            raise
+        raise PublishError("Git 提交/推送失败，已中止且未发布") from None
 
     markdown = (artifact_dir / "report.md").read_text(encoding="utf-8")
     try:

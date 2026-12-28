@@ -248,8 +248,12 @@ def parse_stream_json(text: str) -> AgentSession:
 
     events: list[dict[str, Any]] = []
     parse_errors = 0
-    for raw_line in text.splitlines():
-        line = raw_line.strip().lstrip("\ufeff").strip()
+    # JSONL lines are separated by "\n" only.  ``str.splitlines()`` also breaks
+    # on U+2028/U+2029 and other Unicode line boundaries, which are legal
+    # unescaped characters inside JSON strings (Node's JSON.stringify emits
+    # them raw); splitting on those would corrupt otherwise valid events.
+    for raw_line in text.split("\n"):
+        line = raw_line.rstrip("\r").strip().lstrip("\ufeff").strip()
         if not line:
             continue
         try:

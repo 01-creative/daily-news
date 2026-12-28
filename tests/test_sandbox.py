@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from briefing import sandbox as sandbox_module
 from briefing.sandbox import Sandbox, SandboxError
 
 REAL_KEY = "sk-REAL-TEST-KEY-0123456789abcdef"
@@ -95,3 +97,35 @@ def test_run_dir_is_absolute_even_when_given_relative(tmp_path: Path, monkeypatc
     sandbox = Sandbox(image="img", run_dir=Path("relative-run"), api_key=REAL_KEY, max_tokens=1)
     assert sandbox.run_dir == (tmp_path / "relative-run").resolve()
     assert os.path.isabs(sandbox.run_dir)
+
+
+def test_relay_key_file_lives_outside_raw_artifacts_and_is_cleaned(tmp_path: Path) -> None:
+    sandbox = _sandbox(tmp_path / "raw")
+    assert sandbox.run_dir == (tmp_path / "raw").resolve()
+    assert sandbox._relay_env_dir != sandbox.run_dir
+    assert not sandbox._relay_env_file.is_relative_to(sandbox.run_dir)
+    sandbox._relay_env_file.write_text("RELAY_API_KEY=secret\n", encoding="utf-8")
+    sandbox.close()
+    assert not sandbox._relay_env_file.exists()
+    assert not sandbox._relay_env_dir.exists()
+
+
+def test_docker_cli_subprocess_does_not_inherit_the_model_key(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", REAL_KEY)
+    monkeypatch.setenv("BRIEFING_PUSH_TOKEN", "push-secret")
+    captured: dict[str, object] = {}
+
+    def fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs.get("env")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(sandbox_module.subprocess, "run", fake_run)
+    sandbox_module._docker(["version"])
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert "ANTHROPIC_AUTH_TOKEN" not in env
+    assert "BRIEFING_PUSH_TOKEN" not in env
+    assert REAL_KEY not in repr(env)

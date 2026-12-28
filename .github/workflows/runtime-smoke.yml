@@ -1,0 +1,84 @@
+name: Runtime smoke (temporary)
+
+# TEMPORARY pre-merge verification: runs the real plan+generate dry-run on a
+# branch push without any publish path. Removed before merging PR #4.
+on:
+  push:
+    branches: [feat/runtime-publish]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: runtime-smoke
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  BRIEFING_IMAGE: "briefing-agent:smoke"
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install runtime dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Build runtime image
+        run: docker build --file briefing/sandbox/Dockerfile --tag "$BRIEFING_IMAGE" .
+
+      - name: Plan dry-run
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          HAS_MODEL_KEY: ${{ secrets.ANTHROPIC_AUTH_TOKEN != '' }}
+          HAS_PUSH_TOKEN: ${{ secrets.BRIEFING_PUSH_TOKEN != '' }}
+          HAS_FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m briefing plan \
+            --dry-run --force --publish-date 2026-12-26 \
+            --plan-out "$RUNNER_TEMP/plan.json"
+
+      - name: Generate and validate
+        env:
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.ANTHROPIC_AUTH_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/briefing-out" "$RUNNER_TEMP/briefing-raw"
+          python -m briefing generate \
+            --out "$RUNNER_TEMP/briefing-out" \
+            --raw-dir "$RUNNER_TEMP/briefing-raw" \
+            --image "$BRIEFING_IMAGE" \
+            --plan-file "$RUNNER_TEMP/plan.json"
+
+      - name: Upload smoke output
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: briefing-smoke-output
+          path: ${{ runner.temp }}/briefing-out
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload smoke raw events
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: briefing-smoke-raw
+          path: ${{ runner.temp }}/briefing-raw
+          if-no-files-found: ignore
+          retention-days: 30

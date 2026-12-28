@@ -356,9 +356,15 @@ def _tool_log_entries(runs: Sequence[tuple[str, Any]]) -> list[dict[str, Any]]:
     return entries
 
 
-def _cleanup_on_leak(out_dir: Path, raw_dir: Path) -> None:
-    shutil.rmtree(out_dir, ignore_errors=True)
-    shutil.rmtree(raw_dir, ignore_errors=True)
+def _cleanup_on_leak(out_dir: Path, raw_dir: Path, repo_root: Path) -> None:
+    """Remove generated raw/output dirs after a leak, never repo root/ancestors."""
+    protected = {repo_root.resolve(), Path.cwd().resolve()}
+    protected.update(path.parents for path in list(protected))
+    for path in (out_dir, raw_dir):
+        resolved = path.resolve()
+        if resolved in protected or resolved == Path(resolved.anchor):
+            continue
+        shutil.rmtree(resolved, ignore_errors=True)
 
 
 def generate_report(
@@ -391,6 +397,13 @@ def generate_report(
 
     out_dir = Path(out_dir)
     raw_dir = Path(raw_dir)
+    resolved_repo = Path(repo_root).resolve()
+    for label, path in (("out_dir", out_dir), ("raw_dir", raw_dir)):
+        resolved_path = path.resolve()
+        if resolved_path == resolved_repo or resolved_repo.is_relative_to(resolved_path):
+            raise GenerationError(f"{label} 不能是仓库根目录或其上级目录")
+    out_dir = out_dir.resolve()
+    raw_dir = raw_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     raw_dir.mkdir(parents=True, exist_ok=True)
 
@@ -421,6 +434,8 @@ def generate_report(
     initial_units: int | None = None
     initial_errors: list[str] = []
     repair_errors: list[str] = []
+    initial_bad_fields: set[str] = set()
+    repair_bad_fields: set[str] = set()
     repair_skipped_reason: str | None = None
     repair_attempted = False
     repair_prompt_hash: str | None = None
@@ -474,6 +489,13 @@ def generate_report(
                 evidence_urls=evidence,
                 previous_reports=previous_texts,
             )
+            initial_bad_fields = {
+                field
+                for field in schemas.DAILY_OPTIONAL_FIELDS
+                if any(
+                    error.startswith(field) for error in initial_result.global_errors
+                )
+            }
             initial_errors = _repair_errors(
                 report_type=report_type,
                 initial_parse_failed=False,
@@ -484,12 +506,14 @@ def generate_report(
                 initial_raw.get("summary")
                 if report_type == "daily"
                 and _envelope_field_valid("summary", initial_raw.get("summary"))
+                and "summary" not in initial_bad_fields
                 else None
             )
             initial_extended = (
                 initial_raw.get("extended")
                 if report_type == "daily"
                 and _envelope_field_valid("extended", initial_raw.get("extended"))
+                and "extended" not in initial_bad_fields
                 else None
             )
             initial_j_ok = (
@@ -568,6 +592,14 @@ def generate_report(
                         evidence_urls=evidence,
                         previous_reports=previous_texts,
                     )
+                    repair_bad_fields = {
+                        field
+                        for field in schemas.DAILY_OPTIONAL_FIELDS
+                        if any(
+                            error.startswith(field)
+                            for error in repair_result.global_errors
+                        )
+                    }
                     repair_errors = _repair_errors(
                         report_type=report_type,
                         initial_parse_failed=False,
@@ -635,6 +667,7 @@ def generate_report(
                 initial_raw is not None
                 and field in initial_raw
                 and _envelope_field_valid(field, initial_raw[field])
+                and field not in initial_bad_fields
             ):
                 value = initial_raw[field]
                 found = True
@@ -642,6 +675,7 @@ def generate_report(
                 repair_raw is not None
                 and field in repair_raw
                 and _envelope_field_valid(field, repair_raw[field])
+                and field not in repair_bad_fields
             ):
                 value = repair_raw[field]
                 found = True
@@ -791,7 +825,7 @@ def generate_report(
         ]
         scan_files_for_secrets(files_to_scan, exact_values=(api_key,))
     except SecretLeakError:
-        _cleanup_on_leak(out_dir, raw_dir)
+        _cleanup_on_leak(out_dir, raw_dir, resolved_repo)
         raise GenerationError("检测到疑似密钥泄露，已中止并清理全部产物") from None
 
     return GenerationResult(

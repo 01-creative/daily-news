@@ -69,14 +69,39 @@ def test_briefing_workflow_has_heartbeat_dispatch_and_single_flight() -> None:
 
 def test_briefing_jobs_are_ordered_and_dry_run_cannot_publish() -> None:
     jobs = _load("briefing.yml")["jobs"]
-    assert set(jobs) == {"plan", "generate", "publish"}
+    assert set(jobs) == {"plan", "generate", "publish", "finalize"}
     assert jobs["generate"]["needs"] == "plan"
     assert set(jobs["publish"]["needs"]) == {"plan", "generate"}
+    assert set(jobs["finalize"]["needs"]) == {"plan", "generate", "publish"}
     assert "always()" in jobs["publish"]["if"]
     assert "dry_run != 'true'" in jobs["publish"]["if"]
     assert "action == 'generate'" in jobs["publish"]["if"]
+    assert "github.ref == 'refs/heads/main'" in jobs["publish"]["if"]
     assert jobs["generate"]["if"] == "needs.plan.outputs.action == 'generate'"
     assert jobs["plan"]["outputs"]["plan"] == "${{ steps.plan.outputs.plan_json }}"
+
+
+def test_briefing_finalizer_covers_setup_failures() -> None:
+    jobs = _load("briefing.yml")["jobs"]
+    finalize = jobs["finalize"]
+    condition = finalize["if"]
+    assert "always()" in condition
+    assert "needs.plan.result == 'success'" in condition
+    assert "action == 'generate'" in condition
+    assert "dry_run != 'true'" in condition
+    assert "needs.generate.result != 'success'" in condition
+    assert "needs.publish.result != 'success'" in condition
+    assert not any(
+        str(step.get("uses", "")).startswith("actions/checkout@")
+        for step in finalize["steps"]
+    )
+    step = next(s for s in finalize["steps"] if "mark-failed" in str(s.get("run", "")))
+    assert "BRIEFING_PUSH_TOKEN" in step["env"]
+    assert "PLAN_JSON" in step["env"]
+    assert "GENERATE_RESULT" in step["env"]
+    assert "PUBLISH_RESULT" in step["env"]
+    assert "ANTHROPIC_AUTH_TOKEN" not in _all_text(finalize)
+    assert "FEISHU_WEBHOOK" not in _all_text(finalize)
 
 
 def test_briefing_secret_boundaries() -> None:
@@ -87,9 +112,14 @@ def test_briefing_secret_boundaries() -> None:
 
     # The plan step reads state with the ephemeral read-only GITHUB_TOKEN.
     assert "github.token" in plan_text
-    assert "BRIEFING_PUSH_TOKEN" not in plan_text
-    assert "FEISHU_WEBHOOK" not in plan_text
-    assert "ANTHROPIC_AUTH_TOKEN" not in plan_text
+    # Preflight may reference the secret NAMES only to compute existence
+    # booleans; the values are never passed to the plan job.
+    plan_step = next(step for step in jobs["plan"]["steps"] if step.get("id") == "plan")
+    assert plan_step["env"]["HAS_MODEL_KEY"] == "${{ secrets.ANTHROPIC_AUTH_TOKEN != '' }}"
+    assert plan_step["env"]["HAS_PUSH_TOKEN"] == "${{ secrets.BRIEFING_PUSH_TOKEN != '' }}"
+    assert plan_step["env"]["HAS_FEISHU_WEBHOOK"] == "${{ secrets.FEISHU_WEBHOOK != '' }}"
+    for secret in ("ANTHROPIC_AUTH_TOKEN", "BRIEFING_PUSH_TOKEN", "FEISHU_WEBHOOK"):
+        assert f"${{{{ secrets.{secret} }}}}" not in plan_text
 
     # The generation job gets ONLY the model key; no repo push or Feishu secret.
     assert "secrets.ANTHROPIC_AUTH_TOKEN" in generate_text
@@ -123,6 +153,13 @@ def test_briefing_secret_boundaries() -> None:
     assert publish_checkout[0]["with"]["ref"] == "main"
     assert publish_checkout[0]["with"]["fetch-depth"] == 0
 
+    # Finalizer gets only the push PAT (to write the state branch), never the
+    # model key or the Feishu webhook.
+    finalize = jobs["finalize"]
+    assert "${{ secrets.BRIEFING_PUSH_TOKEN }}" in _all_text(finalize)
+    assert "${{ secrets.ANTHROPIC_AUTH_TOKEN }}" not in _all_text(finalize)
+    assert "${{ secrets.FEISHU_WEBHOOK }}" not in _all_text(finalize)
+
 
 def test_briefing_artifacts_and_timeouts() -> None:
     jobs = _load("briefing.yml")["jobs"]
@@ -154,6 +191,7 @@ def test_briefing_artifacts_and_timeouts() -> None:
     assert jobs["plan"]["timeout-minutes"] == 10
     assert jobs["generate"]["timeout-minutes"] == 90
     assert jobs["publish"]["timeout-minutes"] >= 300
+    assert jobs["finalize"]["timeout-minutes"] == 10
 
 
 def test_tag_workflow_creates_snapshot_and_report_tags() -> None:

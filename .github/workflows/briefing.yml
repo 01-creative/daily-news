@@ -62,9 +62,15 @@ jobs:
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
+          GITHUB_REF: ${{ github.ref }}
           DRY_RUN_INPUT: ${{ inputs.dry_run }}
           FORCE_INPUT: ${{ inputs.force }}
           PUBLISH_DATE_INPUT: ${{ inputs.publish_date }}
+          # Booleans only (never the values): fail before spending model tokens
+          # when a secret required for the requested run is missing.
+          HAS_MODEL_KEY: ${{ secrets.ANTHROPIC_AUTH_TOKEN != '' }}
+          HAS_PUSH_TOKEN: ${{ secrets.BRIEFING_PUSH_TOKEN != '' }}
+          HAS_FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK != '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -135,7 +141,8 @@ jobs:
       always() &&
       needs.plan.result == 'success' &&
       needs.plan.outputs.action == 'generate' &&
-      needs.plan.outputs.dry_run != 'true'
+      needs.plan.outputs.dry_run != 'true' &&
+      github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
@@ -186,3 +193,36 @@ jobs:
           path: ${{ runner.temp }}/publish-receipt.json
           if-no-files-found: ignore
           retention-days: 90
+
+  finalize:
+    needs: [plan, generate, publish]
+    if: >-
+      always() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.action == 'generate' &&
+      needs.plan.outputs.dry_run != 'true' &&
+      (needs.generate.result != 'success' || needs.publish.result != 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install runtime dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Ensure failure marker for publish-setup failures
+        env:
+          BRIEFING_PUSH_TOKEN: ${{ secrets.BRIEFING_PUSH_TOKEN }}
+          PLAN_JSON: ${{ needs.plan.outputs.plan }}
+          GENERATE_RESULT: ${{ needs.generate.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m briefing mark-failed
