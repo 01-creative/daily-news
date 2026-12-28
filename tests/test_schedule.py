@@ -1,8 +1,9 @@
-"""调度计划：最近一期选择、时间窗、提前模式、时区换算、跨月/跨年与校验。"""
+"""调度计划：最近一期选择、时间窗、提前模式、时区换算、跨月/跨年、DST 与校验。"""
 
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, time, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -10,6 +11,7 @@ from briefing.config import UpdateConfig, resolve_timezone
 from briefing.schedule import ReportPlan, latest_plan, plan_for_date
 
 SHANGHAI = timezone(timedelta(hours=8), "Asia/Shanghai")
+NEW_YORK = ZoneInfo("America/New_York")
 
 
 def make_config(**overrides: object) -> UpdateConfig:
@@ -31,6 +33,30 @@ def shanghai(
     year: int, month: int, day: int, hour: int = 0, minute: int = 0, second: int = 0
 ) -> datetime:
     return datetime(year, month, day, hour, minute, second, tzinfo=SHANGHAI)
+
+
+def new_york(
+    year: int,
+    month: int,
+    day: int,
+    hour: int = 0,
+    minute: int = 0,
+    second: int = 0,
+    *,
+    fold: int = 0,
+) -> datetime:
+    return datetime(year, month, day, hour, minute, second, tzinfo=NEW_YORK, fold=fold)
+
+
+def utc(
+    year: int, month: int, day: int, hour: int = 0, minute: int = 0, second: int = 0
+) -> datetime:
+    return datetime(year, month, day, hour, minute, second, tzinfo=UTC)
+
+
+def assert_actual_span(start: datetime, end: datetime, expected: timedelta) -> None:
+    """按 UTC 瞬时断言实际经过时长（而非墙上时间差）。"""
+    assert end.astimezone(UTC) - start.astimezone(UTC) == expected
 
 
 def test_plan_for_date_weekly_builds_all_fields() -> None:
@@ -357,7 +383,11 @@ def test_daily_midnight_boundary() -> None:
     ],
 )
 def test_latest_plan_matches_brute_force_reference(cfg: UpdateConfig) -> None:
-    """独立参照实现：枚举前后 9 天的所有期次，取 start_at <= now 中最晚的一期。"""
+    """独立参照实现：枚举前后 9 天的所有期次，取 start_at <= now 中最晚的一期。
+
+    仅覆盖无 DST 的 Asia/Shanghai 与 UTC；参照实现复用了 `plan_for_date`，无法独立
+    验证 UTC 瞬时语义。DST 用例见文件末尾，直接断言 UTC 瞬时与时长差。
+    """
     tz = resolve_timezone(cfg.timezone)
     sample_times = [
         (0, 0, 0),
@@ -408,3 +438,345 @@ def test_unknown_report_type_rejected() -> None:
         plan_for_date(cfg, date(2026, 12, 26))
     with pytest.raises(ValueError, match="report_type"):
         latest_plan(shanghai(2026, 12, 26, 6, 0), cfg)
+
+
+# ---------------------------------------------------------------------------
+# DST（America/New_York）
+#
+# 2026 年美国夏令时：3-8（周日）02:00 EST → 03:00 EDT；11-1（周日）02:00 EDT → 01:00 EST。
+# 以下用例不复用 plan_for_date 作参照，直接断言 UTC 瞬时、UTC 时长差与本地偏移，
+# 以便抓出"按墙上时间算 ahead/窗口"或"静默挪 1h"的问题。
+# ---------------------------------------------------------------------------
+
+
+def test_spring_forward_daily_ahead_is_actual_four_hours() -> None:
+    cfg = make_config(
+        report_type="daily",
+        weekday=None,
+        time=time(6, 0),
+        run_ahead_hours=4,
+        timezone="America/New_York",
+    )
+    plan = plan_for_date(cfg, date(2026, 3, 8))
+
+    # 发布点：本地 06:00 EDT（-04:00）= 10:00Z，保持本地墙上时间
+    assert plan.publish_at == new_york(2026, 3, 8, 6, 0)
+    assert plan.publish_at.utcoffset() == timedelta(hours=-4)
+    assert plan.publish_at.astimezone(UTC) == utc(2026, 3, 8, 10, 0)
+
+    # 提前 4 个实际小时 → 06:00Z = 本地 01:00 EST（-05:00），不是墙上 02:00
+    assert plan.start_at == new_york(2026, 3, 8, 1, 0)
+    assert plan.start_at.utcoffset() == timedelta(hours=-5)
+    assert plan.start_at.astimezone(UTC) == utc(2026, 3, 8, 6, 0)
+    assert_actual_span(plan.start_at, plan.publish_at, timedelta(hours=4))
+    assert plan.window_end == plan.start_at
+
+    # 日报窗口是实际 24h：06:00Z 往前一天 = 3-7 06:00Z = 本地 3-7 01:00 EST
+    assert plan.window_start == new_york(2026, 3, 7, 1, 0)
+    assert plan.window_start.utcoffset() == timedelta(hours=-5)
+    assert plan.window_start.astimezone(UTC) == utc(2026, 3, 7, 6, 0)
+    assert_actual_span(plan.window_start, plan.window_end, timedelta(hours=24))
+
+
+def test_spring_forward_latest_plan_boundary_and_review_repro() -> None:
+    cfg = make_config(
+        report_type="daily",
+        weekday=None,
+        time=time(6, 0),
+        run_ahead_hours=4,
+        timezone="America/New_York",
+    )
+    # 2026-03-08 01:00 EST == 06:00Z 是 03-08 期次开始时刻
+    before = latest_plan(new_york(2026, 3, 8, 0, 59, 59), cfg)
+    assert before.report_id == "daily:2026-03-07"
+    assert before.start_at.astimezone(UTC) == utc(2026, 3, 7, 7, 0)
+    assert latest_plan(utc(2026, 3, 8, 5, 59, 59), cfg) == before
+
+    at_start = latest_plan(new_york(2026, 3, 8, 1, 0, 0), cfg)
+    assert at_start.report_id == "daily:2026-03-08"
+    assert at_start.start_at.astimezone(UTC) == utc(2026, 3, 8, 6, 0)
+    assert at_start.publish_at.astimezone(UTC) == utc(2026, 3, 8, 10, 0)
+    assert at_start.start_at == at_start.window_end
+
+    # 审查复现：2026-03-08T01:30:00-05:00（06:30Z）必须已进入 03-08 期次
+    repro = latest_plan(new_york(2026, 3, 8, 1, 30, 0), cfg)
+    assert repro.report_id == "daily:2026-03-08"
+    assert repro.start_at.astimezone(UTC) == utc(2026, 3, 8, 6, 0)
+    assert repro.publish_at.astimezone(UTC) == utc(2026, 3, 8, 10, 0)
+    assert_actual_span(repro.start_at, repro.publish_at, timedelta(hours=4))
+    assert repro.start_at <= new_york(2026, 3, 8, 1, 30, 0) < repro.publish_at
+    assert latest_plan(utc(2026, 3, 8, 6, 30), cfg) == repro
+
+
+def test_spring_forward_weekly_window_is_actual_168_hours() -> None:
+    cfg = make_config(
+        weekday=6,
+        time=time(6, 0),
+        run_ahead_hours=0,
+        timezone="America/New_York",
+    )
+    plan = plan_for_date(cfg, date(2026, 3, 8))
+
+    assert plan.publish_at == new_york(2026, 3, 8, 6, 0)  # 06:00-04:00 = 10:00Z
+    assert plan.publish_at.utcoffset() == timedelta(hours=-4)
+    assert plan.publish_at.astimezone(UTC) == utc(2026, 3, 8, 10, 0)
+    assert plan.start_at == plan.publish_at
+    assert plan.window_end == plan.start_at
+    assert plan.window_start == new_york(2026, 3, 1, 5, 0)  # 05:00-05:00 = 10:00Z
+    assert plan.window_start.utcoffset() == timedelta(hours=-5)
+    assert plan.window_start.astimezone(UTC) == utc(2026, 3, 1, 10, 0)
+
+    # 墙上时间差是 7d1h，但实际窗口必须是 168h（旧实现会算出 169h）
+    wall = plan.window_end.replace(tzinfo=None) - plan.window_start.replace(tzinfo=None)
+    assert wall == timedelta(days=7, hours=1)
+    assert_actual_span(plan.window_start, plan.window_end, timedelta(hours=168))
+
+
+def test_spring_forward_weekly_ahead_enters_future_publish_before_02_00() -> None:
+    cfg = make_config(
+        weekday=6,
+        time=time(6, 0),
+        run_ahead_hours=4,
+        timezone="America/New_York",
+    )
+    plan = plan_for_date(cfg, date(2026, 3, 8))
+    assert plan.publish_at.astimezone(UTC) == utc(2026, 3, 8, 10, 0)  # 06:00 EDT
+    assert plan.start_at == new_york(2026, 3, 8, 1, 0)  # 01:00 EST = 06:00Z
+    assert plan.start_at.utcoffset() == timedelta(hours=-5)
+    assert plan.start_at.astimezone(UTC) == utc(2026, 3, 8, 6, 0)
+    assert_actual_span(plan.start_at, plan.publish_at, timedelta(hours=4))
+    assert plan.window_start.astimezone(UTC) == utc(2026, 3, 1, 6, 0)
+    assert_actual_span(plan.window_start, plan.window_end, timedelta(hours=168))
+
+    # 00:59:59 EST 仍是上一期；01:00 EST（01:30 复现同）已进入 03-08 期次
+    assert latest_plan(new_york(2026, 3, 8, 0, 59, 59), cfg).report_id == "weekly:2026-03-01"
+    assert latest_plan(new_york(2026, 3, 8, 1, 0, 0), cfg) == plan
+    assert latest_plan(new_york(2026, 3, 8, 1, 30, 0), cfg) == plan
+    assert latest_plan(utc(2026, 3, 8, 6, 30), cfg) == plan
+
+
+def test_fall_back_daily_ahead_is_actual_four_hours() -> None:
+    cfg = make_config(
+        report_type="daily",
+        weekday=None,
+        time=time(5, 0),
+        run_ahead_hours=4,
+        timezone="America/New_York",
+    )
+    plan = plan_for_date(cfg, date(2026, 11, 1))
+
+    # 发布点：本地 05:00 EST（-05:00）= 10:00Z
+    assert plan.publish_at == new_york(2026, 11, 1, 5, 0)
+    assert plan.publish_at.utcoffset() == timedelta(hours=-5)
+    assert plan.publish_at.astimezone(UTC) == utc(2026, 11, 1, 10, 0)
+
+    # 提前 4 个实际小时 → 06:00Z = 本地 01:00 EST（-05:00，fall-back 第二次出现）；
+    # 旧实现按墙上减 4h 会得到 01:00 EDT（05:00Z），实际提前了 5h。
+    assert plan.start_at == new_york(2026, 11, 1, 1, 0, fold=1)
+    assert plan.start_at.utcoffset() == timedelta(hours=-5)
+    assert plan.start_at.astimezone(UTC) == utc(2026, 11, 1, 6, 0)
+    assert_actual_span(plan.start_at, plan.publish_at, timedelta(hours=4))
+    assert plan.window_end == plan.start_at
+
+    # 日报窗口是实际 24h：06:00Z 往前一天 = 10-31 06:00Z = 本地 10-31 02:00 EDT
+    assert plan.window_start == new_york(2026, 10, 31, 2, 0)
+    assert plan.window_start.utcoffset() == timedelta(hours=-4)
+    assert plan.window_start.astimezone(UTC) == utc(2026, 10, 31, 6, 0)
+    assert_actual_span(plan.window_start, plan.window_end, timedelta(hours=24))
+
+
+def test_fall_back_latest_plan_boundaries_and_fold_distinction() -> None:
+    cfg = make_config(
+        report_type="daily",
+        weekday=None,
+        time=time(5, 0),
+        run_ahead_hours=4,
+        timezone="America/New_York",
+    )
+    # 2026-11-01 06:00Z == 01:00 EST（fold=1）是 11-01 期次开始；此前仍是 10-31 期次
+    before = latest_plan(new_york(2026, 11, 1, 1, 59, 59, fold=0), cfg)
+    assert before.report_id == "daily:2026-10-31"
+    assert before.start_at.astimezone(UTC) == utc(2026, 10, 31, 5, 0)
+    assert before.publish_at.astimezone(UTC) == utc(2026, 10, 31, 9, 0)
+    assert latest_plan(utc(2026, 11, 1, 5, 59, 59), cfg) == before
+
+    at_start = latest_plan(utc(2026, 11, 1, 6, 0), cfg)
+    assert at_start.report_id == "daily:2026-11-01"
+    assert at_start.start_at.astimezone(UTC) == utc(2026, 11, 1, 6, 0)
+    assert at_start.publish_at.astimezone(UTC) == utc(2026, 11, 1, 10, 0)
+    assert at_start.window_end == at_start.start_at
+
+    # 同一本地钟面 01:30：fold=0（EDT，05:30Z）仍属 10-31；fold=1（EST，06:30Z）已属 11-01
+    first_pass = latest_plan(new_york(2026, 11, 1, 1, 30, fold=0), cfg)
+    second_pass = latest_plan(new_york(2026, 11, 1, 1, 30, fold=1), cfg)
+    assert first_pass.report_id == "daily:2026-10-31"
+    assert second_pass.report_id == "daily:2026-11-01"
+    assert first_pass.start_at.astimezone(UTC) == utc(2026, 10, 31, 5, 0)
+    assert second_pass.start_at.astimezone(UTC) == utc(2026, 11, 1, 6, 0)
+    # 用 UTC 表示同一瞬间，结论一致（05:30Z / 06:30Z）
+    assert latest_plan(utc(2026, 11, 1, 5, 30), cfg) == first_pass
+    assert latest_plan(utc(2026, 11, 1, 6, 30), cfg) == second_pass
+
+
+def test_fall_back_weekly_window_is_actual_168_hours() -> None:
+    cfg = make_config(
+        weekday=6,
+        time=time(6, 0),
+        run_ahead_hours=0,
+        timezone="America/New_York",
+    )
+    plan = plan_for_date(cfg, date(2026, 11, 1))
+
+    assert plan.publish_at == new_york(2026, 11, 1, 6, 0)  # 06:00-05:00 = 11:00Z
+    assert plan.publish_at.utcoffset() == timedelta(hours=-5)
+    assert plan.publish_at.astimezone(UTC) == utc(2026, 11, 1, 11, 0)
+    assert plan.start_at == plan.publish_at
+    assert plan.window_end == plan.start_at
+    assert plan.window_start == new_york(2026, 10, 25, 7, 0)  # 07:00-04:00 = 11:00Z
+    assert plan.window_start.utcoffset() == timedelta(hours=-4)
+    assert plan.window_start.astimezone(UTC) == utc(2026, 10, 25, 11, 0)
+
+    # 墙上时间差是 6d23h，但实际窗口必须是 168h（旧实现会算出 167h）
+    wall = plan.window_end.replace(tzinfo=None) - plan.window_start.replace(tzinfo=None)
+    assert wall == timedelta(days=6, hours=23)
+    assert_actual_span(plan.window_start, plan.window_end, timedelta(hours=168))
+
+    # 11-01 06:00 EST（11:00Z）开始；05:59:59 EST（10:59:59Z）仍是 10-25 期次
+    assert latest_plan(new_york(2026, 11, 1, 5, 59, 59), cfg).report_id == "weekly:2026-10-25"
+    assert latest_plan(utc(2026, 11, 1, 11, 0), cfg).report_id == "weekly:2026-11-01"
+
+
+def test_ambiguous_publish_time_uses_first_occurrence_fold_zero() -> None:
+    # 2026-11-01 01:30 在纽约出现两次；发布时刻取 fold=0（EDT，-04:00，05:30Z）
+    cfg = make_config(
+        report_type="daily",
+        weekday=None,
+        time=time(1, 30),
+        run_ahead_hours=0,
+        timezone="America/New_York",
+    )
+    plan = plan_for_date(cfg, date(2026, 11, 1))
+    assert plan.publish_at.fold == 0
+    assert plan.publish_at.utcoffset() == timedelta(hours=-4)
+    assert plan.publish_at.astimezone(UTC) == utc(2026, 11, 1, 5, 30)
+    roundtrip = plan.publish_at.astimezone(UTC).astimezone(NEW_YORK)
+    assert roundtrip.replace(tzinfo=None) == plan.publish_at.replace(tzinfo=None)
+    assert roundtrip.fold == 0
+    assert plan.start_at == plan.publish_at
+    assert plan.window_start.astimezone(UTC) == utc(2026, 10, 31, 5, 30)
+    assert_actual_span(plan.window_start, plan.window_end, timedelta(hours=24))
+
+    # fold=0 的发布点提前 4 个实际小时 → 11-01 01:30Z = 本地 10-31 21:30 EDT
+    ahead_cfg = make_config(
+        report_type="daily",
+        weekday=None,
+        time=time(1, 30),
+        run_ahead_hours=4,
+        timezone="America/New_York",
+    )
+    ahead = plan_for_date(ahead_cfg, date(2026, 11, 1))
+    assert ahead.publish_at.utcoffset() == timedelta(hours=-4)
+    assert ahead.publish_at.astimezone(UTC) == utc(2026, 11, 1, 5, 30)
+    assert ahead.start_at == new_york(2026, 10, 31, 21, 30)
+    assert ahead.start_at.astimezone(UTC) == utc(2026, 11, 1, 1, 30)
+    assert_actual_span(ahead.start_at, ahead.publish_at, timedelta(hours=4))
+    assert ahead.window_start.astimezone(UTC) == utc(2026, 10, 31, 1, 30)
+    assert_actual_span(ahead.window_start, ahead.window_end, timedelta(hours=24))
+
+    # 即使调用方手工传入 fold=1 的 time，也固定取首次出现（fold=0）
+    fold_cfg = make_config(
+        report_type="daily",
+        weekday=None,
+        time=time(1, 30, fold=1),
+        run_ahead_hours=0,
+        timezone="America/New_York",
+    )
+    fold_plan = plan_for_date(fold_cfg, date(2026, 11, 1))
+    assert fold_plan.publish_at.fold == 0
+    assert fold_plan.publish_at.utcoffset() == timedelta(hours=-4)
+    assert fold_plan.publish_at.astimezone(UTC) == utc(2026, 11, 1, 5, 30)
+
+
+@pytest.mark.parametrize("bad_time", [time(2, 0), time(2, 30), time(2, 59)])
+def test_spring_forward_nonexistent_publish_time_raises(bad_time: time) -> None:
+    cfg = make_config(
+        report_type="daily",
+        weekday=None,
+        time=bad_time,
+        timezone="America/New_York",
+    )
+    with pytest.raises(ValueError) as excinfo:
+        plan_for_date(cfg, date(2026, 3, 8))
+    msg = str(excinfo.value)
+    assert "America/New_York" in msg
+    assert "2026-03-08" in msg
+    assert bad_time.strftime("%H:%M") in msg
+    assert "夏令时" in msg
+    assert "不存在" in msg
+    assert "update.time" in msg
+
+
+def test_spring_forward_nonexistent_weekly_publish_time_raises() -> None:
+    cfg = make_config(
+        weekday=6,
+        time=time(2, 30),
+        timezone="America/New_York",
+    )
+    with pytest.raises(ValueError, match="夏令时"):
+        plan_for_date(cfg, date(2026, 3, 8))
+
+
+@pytest.mark.parametrize(
+    ("good_time", "expected_utc"),
+    [
+        (time(1, 59), utc(2026, 3, 8, 6, 59)),
+        (time(3, 0), utc(2026, 3, 8, 7, 0)),
+    ],
+)
+def test_times_adjacent_to_spring_forward_gap_are_valid(
+    good_time: time, expected_utc: datetime
+) -> None:
+    cfg = make_config(
+        report_type="daily",
+        weekday=None,
+        time=good_time,
+        timezone="America/New_York",
+    )
+    plan = plan_for_date(cfg, date(2026, 3, 8))
+    assert plan.publish_at.astimezone(UTC) == expected_utc
+
+
+def test_latest_plan_with_nonexistent_publish_time() -> None:
+    cfg = make_config(
+        report_type="daily",
+        weekday=None,
+        time=time(2, 30),
+        timezone="America/New_York",
+    )
+    # 3-7 当天正常：下一期（3-8）发布时刻不存在不应误伤当天/上一期选择
+    assert latest_plan(new_york(2026, 3, 7, 12, 0), cfg).report_id == "daily:2026-03-07"
+    assert latest_plan(new_york(2026, 3, 7, 2, 0), cfg).report_id == "daily:2026-03-06"
+
+    # 3-8 是当前应发布日且发布时刻不存在：明确报错，不静默回退/挪动
+    with pytest.raises(ValueError) as excinfo:
+        latest_plan(new_york(2026, 3, 8, 1, 0), cfg)
+    msg = str(excinfo.value)
+    assert "2026-03-08" in msg
+    assert "夏令时" in msg
+    assert "不存在" in msg
+
+    # 下一期正常开始后（3-9 02:30 EDT = 06:30Z 之后）恢复
+    assert latest_plan(new_york(2026, 3, 9, 3, 0), cfg).report_id == "daily:2026-03-09"
+
+
+def test_latest_plan_weekly_around_nonexistent_publish_sunday() -> None:
+    cfg = make_config(
+        weekday=6,
+        time=time(2, 30),
+        timezone="America/New_York",
+    )
+    # 周六（3-7）仍取上一期 3-1，不因次日发布时刻不存在而报错
+    assert latest_plan(new_york(2026, 3, 7, 12, 0), cfg).report_id == "weekly:2026-03-01"
+    # 周日（3-8）当前应发布时刻不存在 → 报错
+    with pytest.raises(ValueError, match="夏令时"):
+        latest_plan(new_york(2026, 3, 8, 1, 0), cfg)

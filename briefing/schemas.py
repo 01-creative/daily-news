@@ -146,6 +146,7 @@ VULNERABILITY_ITEM_SCHEMA: dict[str, Any] = {
         "why",
         "action",
         "status",
+        "preconditions",
         "sources",
     ],
     "properties": {
@@ -157,7 +158,7 @@ VULNERABILITY_ITEM_SCHEMA: dict[str, Any] = {
         "action": _text("action"),
         "status": {"type": "string", "enum": list(VULN_STATUSES)},
         "status_note": _text("status_note", non_empty=False),
-        "preconditions": _text("preconditions", non_empty=False),
+        "preconditions": _text("preconditions"),
         "cve_ids": CVE_IDS_SCHEMA,
         "tags": TAGS_SCHEMA,
         "follow_up": {"type": "boolean"},

@@ -9,17 +9,21 @@ Validation layers, in order:
 
 1. JSON Schema per section (``briefing.schemas``) plus report-level envelope.
 2. First-published time window (or daily ``"unknown"``, which skips the window
-   but forbids reusing seen URLs/CVEs).
-3. Source URLs: http(s), host present, no userinfo, not localhost/loopback/
-   private/link-local, and normalized URL present in ``evidence_urls``.
-4. Reuse of source URLs or CVE IDs (from ``cve_ids`` / ``title``) seen in
+   but forbids reusing seen URLs/vulnerability IDs and forbids ``follow_up``).
+3. Source URLs: http(s), ASCII host only (no IDN/invisible characters), no
+   userinfo, not localhost/loopback/private/link-local, and normalized URL
+   present in ``evidence_urls``.
+4. Reuse of source URLs or vulnerability IDs (CVE / CNVD / CNNVD / GHSA, from
+   ``cve_ids`` / ``title``) seen in
    ``previous_reports`` requires ``follow_up=true`` with a non-empty
    ``follow_up_reason`` (except daily ``"unknown"`` items, which may not reuse
    anything at all).
 5. Safety: raw HTML tags, inline event handlers and ``javascript:``/``data:``
-   links in any text field fail the section; the optional daily ``summary`` is
-   reported as a global error.
+   links in text fields fail the section (source URLs are checked by URL
+   safety instead); the optional daily ``summary`` is reported as a global
+   error.
 6. Empty-section rule (``items`` empty <=> non-empty ``empty_note``).
+7. ``status == "disputed"`` requires a non-empty ``status_note``.
 
 Errors are deterministic: same input yields the same order and text.
 """
@@ -28,6 +32,7 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import unicodedata
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, tzinfo
@@ -79,11 +84,22 @@ _ENVELOPE_VALIDATORS: dict[str, Draft202012Validator] = {
 
 _REQUIRED_RE = re.compile(r"'([^']+)' is a required property")
 _DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_CVE_RE = re.compile(r"(?<![A-Za-z0-9])CVE-\d{4}-\d{4,}(?![A-Za-z0-9])", re.IGNORECASE)
+_VULN_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"CVE-\d{4}-\d{4,}"
+    r"|CNVD-\d{4}-\d{4,}"
+    # CNNVD uses YYYYMM (6 digits) today, but historical reports also contain
+    # YYYY (4-digit) IDs such as CNNVD-2026-32826384; accept both.
+    r"|CNNVD-\d{4,6}-\d{4,}"
+    r"|GHSA-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}"
+    r")(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
 _URL_RE = re.compile(
     r"https?://[^\s<>\"'`\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]+",
     re.IGNORECASE,
 )
+_ASCII_HOST_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 
 # ---------------------------------------------------------------------------
 # Safety scan (raw HTML / dangerous links)
@@ -211,6 +227,11 @@ def _strip_url_edges(raw: str) -> str:
     return value
 
 
+def _has_hidden_or_control(value: str) -> bool:
+    """True if the text contains whitespace, controls or format/invisible chars."""
+    return any(ch.isspace() or unicodedata.category(ch)[0] == "C" for ch in value)
+
+
 def normalize_url(raw: str) -> str:
     """Normalize an http(s) URL so equivalent spellings compare equal.
 
@@ -218,8 +239,11 @@ def normalize_url(raw: str) -> str:
     fragments, trailing slashes and trailing sentence punctuation (including
     unbalanced closing brackets from Markdown).  Raises ``ValueError`` for
     non-http(s) URLs, userinfo, missing host, whitespace, backslashes and
-    malformed URLs.  Host safety (private/loopback ranges) is checked
-    separately so callers can normalize evidence/prior-report URLs too.
+    malformed URLs.  Hosts must be ASCII (punycode ``xn--...`` is fine): IDN
+    lookalikes, Unicode dot/digit variants and invisible/format characters are
+    rejected here so evidence normalization, source checks and reuse detection
+    all apply the same rule.  Host safety (private/loopback ranges) is checked
+    separately so callers can normalize public evidence/prior-report URLs too.
     """
     if not isinstance(raw, str):
         raise TypeError("URL 必须是字符串")
@@ -233,6 +257,12 @@ def normalize_url(raw: str) -> str:
     try:
         parts = urlsplit(value)
     except ValueError as exc:
+        # Some Unicode host spellings are rejected by urllib's own NFKC check
+        # before our host validation runs; keep the actionable IDN message.
+        if any(ord(ch) > 0x7F for ch in value):
+            raise ValueError(
+                "主机名包含非 ASCII 或不可见字符，不支持 IDN；请使用 ASCII/punycode 域名"
+            ) from exc
         raise ValueError(f"URL 无法解析（{exc}）") from exc
     scheme = parts.scheme.lower()
     if scheme not in ("http", "https"):
@@ -246,6 +276,18 @@ def normalize_url(raw: str) -> str:
     host = parts.hostname
     if not host:
         raise ValueError("缺少主机名")
+    if any(ord(ch) > 0x7F for ch in host):
+        raise ValueError(
+            "主机名包含非 ASCII 或不可见字符，不支持 IDN；请使用 ASCII/punycode 域名"
+        )
+    if "%" in host:
+        raise ValueError("主机名包含百分号编码，不支持")
+    if not _ASCII_HOST_RE.fullmatch(host):
+        raise ValueError("主机名包含非法字符")
+    if "<" in value or ">" in value:
+        raise ValueError("URL 包含 HTML 标记字符（< 或 >）")
+    if _has_hidden_or_control(value):
+        raise ValueError("URL 包含空白、控制或不可见格式字符")
     host = host.rstrip(".").lower()
     if not host:
         raise ValueError("缺少主机名")
@@ -281,8 +323,6 @@ def _host_problem(normalized: str) -> str | None:
         return "缺少主机名"
     if host == "localhost" or host.endswith(".localhost") or host == "localhost.localdomain":
         return f"主机 {host} 属于本地地址"
-    if "%" in host:
-        return f"主机 {host} 包含百分号编码"
     ip = _parse_ip(host)
     if ip is not None:
         if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
@@ -326,8 +366,8 @@ def _collect_urls(text: str) -> set[str]:
     return urls
 
 
-def _collect_cves(text: str) -> set[str]:
-    return {match.upper() for match in _CVE_RE.findall(text)}
+def _collect_vuln_ids(text: str) -> set[str]:
+    return {match.upper() for match in _VULN_ID_RE.findall(text)}
 
 
 def _collect_evidence(evidence_urls: Iterable[str]) -> set[str]:
@@ -344,31 +384,31 @@ def _collect_evidence(evidence_urls: Iterable[str]) -> set[str]:
 
 def _collect_previous(previous_reports: Sequence[str]) -> tuple[set[str], set[str]]:
     seen_urls: set[str] = set()
-    seen_cves: set[str] = set()
+    seen_ids: set[str] = set()
     for text in previous_reports:
         if not isinstance(text, str):
             raise TypeError("previous_reports 的元素必须是字符串")
         seen_urls.update(_collect_urls(text))
-        seen_cves.update(_collect_cves(text))
-    return seen_urls, seen_cves
+        seen_ids.update(_collect_vuln_ids(text))
+    return seen_urls, seen_ids
 
 
-def _item_cve_ids(item: Mapping[str, Any]) -> set[str]:
-    """CVEs that identify this item (``cve_ids`` and the title only).
+def _item_vuln_ids(item: Mapping[str, Any]) -> set[str]:
+    """CVE/CNVD/CNNVD/GHSA IDs that identify this item.
 
-    Free-text mentions elsewhere (e.g. comparing a new bug with an old CVE) do
-    not make the item a follow-up.
+    Only ``cve_ids`` and the title are considered; free-text mentions elsewhere
+    (e.g. comparing a new bug with an old CVE) do not make the item a follow-up.
     """
-    cves: set[str] = set()
+    ids: set[str] = set()
     cve_ids = item.get("cve_ids")
     if isinstance(cve_ids, list):
         for value in cve_ids:
             if isinstance(value, str):
-                cves.update(_collect_cves(value))
+                ids.update(_collect_vuln_ids(value))
     title = item.get("title")
     if isinstance(title, str):
-        cves.update(_collect_cves(title))
-    return cves
+        ids.update(_collect_vuln_ids(title))
+    return ids
 
 
 # ---------------------------------------------------------------------------
@@ -558,12 +598,12 @@ def _unsafe_errors(path: str, text: str) -> list[str]:
     return [f"{path}: 含不允许的内容（{'、'.join(reasons)}）"]
 
 
-def _reuse_details(urls: Sequence[str], cves: Sequence[str]) -> str:
+def _reuse_details(urls: Sequence[str], ids: Sequence[str]) -> str:
     parts: list[str] = []
     if urls:
         parts.append("已见 URL: " + ", ".join(urls))
-    if cves:
-        parts.append("已见 CVE: " + ", ".join(cves))
+    if ids:
+        parts.append("已见漏洞编号: " + ", ".join(ids))
     return "；".join(parts)
 
 
@@ -577,13 +617,17 @@ def _check_item(
     window_end: datetime,
     evidence: set[str],
     seen_urls: set[str],
-    seen_cves: set[str],
+    seen_ids: set[str],
 ) -> list[str]:
     errors: list[str] = []
     prefix = f"{section}[{index}]"
 
-    # 1. Safety: every string in the item (including URLs and tag arrays).
+    # 1. Safety: every string in the item except source URLs (URL safety is
+    # checked by _check_source_url; source titles and all body text still get
+    # the strict HTML / dangerous-link scan).
     for path, text in _iter_strings(item, prefix):
+        if path.startswith(f"{prefix}.sources[") and path.endswith("].url"):
+            continue
         errors.extend(_unsafe_errors(path, text))
 
     # 2. First-published time window (or daily "unknown").
@@ -599,6 +643,17 @@ def _check_item(
         )
         if time_error is not None:
             errors.append(time_error)
+
+    # 2b. A disputed vulnerability must explain the dispute.
+    if item.get("status") == "disputed":
+        status_note = item.get("status_note")
+        if status_note is None or (
+            isinstance(status_note, str) and not status_note.strip()
+        ):
+            errors.append(
+                f"{prefix}.status_note: status 为 disputed 时必须提供非空 status_note"
+                "（说明争议点）"
+            )
 
     # 3. Sources: URL safety + provenance against this run's tool evidence.
     item_urls: list[str] = []
@@ -621,34 +676,39 @@ def _check_item(
                     f"{url_path}: 来源 URL 未出现在本次工具记录 evidence_urls 中（{raw_url}）"
                 )
 
-    # 4. Reuse of previously seen URLs/CVEs.
-    item_cves = _item_cve_ids(item)
+    # 4. Reuse of previously seen URLs / vulnerability IDs.
+    item_ids = _item_vuln_ids(item)
     reused_urls = sorted({url for url in item_urls if url in seen_urls})
-    reused_cves = sorted(item_cves & seen_cves)
-    has_reuse = bool(reused_urls or reused_cves)
+    reused_ids = sorted(item_ids & seen_ids)
+    has_reuse = bool(reused_urls or reused_ids)
     follow_up = item.get("follow_up")
     reason = item.get("follow_up_reason")
     reason_missing = reason is None or (isinstance(reason, str) and not reason.strip())
 
     if unknown_first_published:
         # Daily "unknown" skips the window, but then it may not repeat anything
-        # from previous_reports (caller passes the last three days for daily).
+        # from previous_reports (caller passes the last three days for daily)
+        # and may not be a follow-up at all.
         if has_reuse:
-            details = _reuse_details(reused_urls, reused_cves)
+            details = _reuse_details(reused_urls, reused_ids)
             errors.append(
                 f"{prefix}.first_published: first_published 为 unknown 的条目"
-                f"不得复用已见来源或 CVE 编号（{details}）"
+                f"不得复用已见来源或漏洞编号（{details}）"
+            )
+        if follow_up is True:
+            errors.append(
+                f"{prefix}.follow_up: first_published 为 unknown 的条目不得设置 follow_up=true"
             )
     elif has_reuse:
-        details = _reuse_details(reused_urls, reused_cves)
+        details = _reuse_details(reused_urls, reused_ids)
         if follow_up is not True:
             errors.append(
-                f"{prefix}.follow_up: 复用了已见来源或 CVE 编号（{details}），"
+                f"{prefix}.follow_up: 复用了已见来源或漏洞编号（{details}），"
                 "必须设置 follow_up=true 并提供非空 follow_up_reason"
             )
         elif reason_missing:
             errors.append(
-                f"{prefix}.follow_up_reason: 复用已见来源或 CVE 编号（{details}）时，"
+                f"{prefix}.follow_up_reason: 复用已见来源或漏洞编号（{details}）时，"
                 "follow_up_reason 不能为空"
             )
     elif follow_up is True and reason_missing:
@@ -668,7 +728,7 @@ def _check_section_semantics(
     window_end: datetime,
     evidence: set[str],
     seen_urls: set[str],
-    seen_cves: set[str],
+    seen_ids: set[str],
 ) -> list[str]:
     errors: list[str] = []
     items = payload.get("items")
@@ -701,7 +761,7 @@ def _check_section_semantics(
                 window_end=window_end,
                 evidence=evidence,
                 seen_urls=seen_urls,
-                seen_cves=seen_cves,
+                seen_ids=seen_ids,
             )
         )
     return errors
@@ -760,8 +820,9 @@ def validate_report(
             bounds' dates in the window timezone.
         evidence_urls: URLs observed in this run's tool logs; every source URL
             must normalize to one of them.
-        previous_reports: Prior report texts (Markdown).  Their URLs/CVEs count
-            as already seen.  For daily callers pass the last three days.
+        previous_reports: Prior report texts (Markdown).  Their URLs and
+            vulnerability IDs (CVE / CNVD / CNNVD / GHSA) count as already
+            seen.  For daily callers pass the last three days.
 
     Returns:
         ``ValidationResult`` with one ``SectionValidation`` per expected
@@ -796,7 +857,7 @@ def validate_report(
         previous_iter = previous_reports
 
     evidence = _collect_evidence(evidence_iter)
-    seen_urls, seen_cves = _collect_previous(previous_iter)
+    seen_urls, seen_ids = _collect_previous(previous_iter)
 
     if not isinstance(report, Mapping):
         message = f"报告必须是 JSON 对象（实际为 {_json_type_name(report)}）"
@@ -854,7 +915,7 @@ def validate_report(
                     window_end=window_end,
                     evidence=evidence,
                     seen_urls=seen_urls,
-                    seen_cves=seen_cves,
+                    seen_ids=seen_ids,
                 )
             )
         sections[name] = SectionValidation(

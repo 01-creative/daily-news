@@ -26,9 +26,10 @@ VULN_REQUIRED = {
     "why",
     "action",
     "status",
+    "preconditions",
     "sources",
 }
-VULN_OPTIONAL = {"cve_ids", "tags", "status_note", "preconditions", "follow_up", "follow_up_reason"}
+VULN_OPTIONAL = {"cve_ids", "tags", "status_note", "follow_up", "follow_up_reason"}
 PAPER_REQUIRED = {"title", "venue", "first_published", "contribution", "why", "sources"}
 PAPER_OPTIONAL = {"boundary", "follow_up", "follow_up_reason"}
 INCIDENT_REQUIRED = {"title", "first_published", "what", "why", "sources"}
@@ -269,10 +270,10 @@ def test_text_limits_match_taskbook_and_every_text_field_is_bounded() -> None:
 
 def test_required_text_fields_are_non_blank_while_optional_ones_may_be_empty() -> None:
     vuln = _item_schema("weekly", "vulnerabilities")["properties"]
-    for field in ("title", "first_published", "what", "why", "action"):
+    for field in ("title", "first_published", "what", "why", "action", "preconditions"):
         assert vuln[field]["minLength"] == 1
         assert vuln[field]["pattern"] == schemas.NONBLANK_PATTERN
-    for field in ("status_note", "preconditions", "follow_up_reason"):
+    for field in ("status_note", "follow_up_reason"):
         assert "minLength" not in vuln[field]
         assert "pattern" not in vuln[field]
         assert vuln[field]["maxLength"] == schemas.TEXT_LIMITS[field]

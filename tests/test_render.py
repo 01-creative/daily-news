@@ -33,6 +33,7 @@ def vuln(**overrides: Any) -> dict[str, Any]:
         "why": "影响面大。",
         "action": "尽快升级。",
         "status": "in_wild",
+        "preconditions": "无特殊前提。",
         "sources": [{"url": "https://example.com/vuln-1"}],
     }
     item.update(overrides)
@@ -116,7 +117,7 @@ def test_weekly_golden_output() -> None:
                         status_note="仅针对特定版本",
                         preconditions="仅 1.x 版本受影响。",
                         tags=["EDUSRC"],
-                        cve_ids=["CVE-2026-12345"],
+                        cve_ids=["CVE-2026-10001", "CNVD-2026-20002"],
                         follow_up=True,
                         follow_up_reason="上期已报道，本期有更新",
                         sources=[
@@ -151,12 +152,13 @@ def test_weekly_golden_output() -> None:
         "\n"
         "━━━━ 一、重大漏洞 ━━━━\n"
         "\n"
-        "【严重】示例漏洞\n"
+        "【严重】CVE-2026-10001 / CNVD-2026-20002 — 示例漏洞\n"
         "是什么：这是漏洞说明。\n"
         "为什么重要：影响面大。\n"
         "现在能做什么：尽快升级。\n"
         "状态：已发现在野利用（仅针对特定版本）\n"
         "前提/不受影响：仅 1.x 版本受影响。\n"
+        "跟进：上期已报道，本期有更新\n"
         "→ https://example.com/vuln-1\n"
         "→ https://example.com/vuln-2\n"
         "\n"
@@ -166,6 +168,7 @@ def test_weekly_golden_output() -> None:
         "贡献：提出新方法。\n"
         "为什么重要：揭示新风险。\n"
         "边界：仅限模拟环境。\n"
+        "跟进：续报\n"
         "→ https://example.com/paper-1\n"
         "\n"
         "━━━━ 三、安全事件 ━━━━\n"
@@ -185,12 +188,10 @@ def test_weekly_golden_output() -> None:
     output = render_report(state)
     assert output == expected
     # Fields that are deliberately not expanded.
-    assert "上期已报道" not in output
     assert "follow_up" not in output
-    assert "CVE-2026-12345" not in output
     assert "EDUSRC" not in output  # weekly tags are not rendered
     assert "来源一" not in output  # source titles are not rendered
-    assert "ctf" not in output
+    assert "ctf" not in output  # weekly kind is not rendered
     assert "2026-12-21" not in output  # vulnerability first_published is not rendered
     assert "学习点" not in output
 
@@ -207,13 +208,37 @@ def test_daily_golden_output_with_summary_and_extended() -> None:
                         severity="high",
                         status="poc",
                         tags=["EDUSRC", "KEV"],
+                        cve_ids=["CVE-2026-10001", "CNVD-2026-20002"],
+                        follow_up=True,
+                        follow_up_reason="上期已报道，本期有补充",
                         sources=[{"url": "https://example.com/vuln-1"}],
                     )
                 ],
                 "empty_note": None,
             },
             "papers": {"status": "ok", "items": [], "empty_note": "本期无论文。"},
-            "news_ctf": {"status": "failed", "items": [], "empty_note": None},
+            "news_ctf": {
+                "status": "ok",
+                "items": [
+                    incident(
+                        title="示例资讯",
+                        what="发生了什么。",
+                        why="为什么重要。",
+                        kind="news",
+                        follow_up=True,
+                        follow_up_reason="上期已报道",
+                        sources=[{"url": "https://example.com/incident-1"}],
+                    ),
+                    incident(
+                        title="示例 CTF",
+                        what="CTF 发生了什么。",
+                        why="CTF 为什么重要。",
+                        kind="ctf",
+                        sources=[{"url": "https://example.com/incident-2"}],
+                    ),
+                ],
+                "empty_note": None,
+            },
         },
     )
     expected = (
@@ -223,11 +248,13 @@ def test_daily_golden_output_with_summary_and_extended() -> None:
         "\n"
         "━━━━ 漏洞情报 ━━━━\n"
         "\n"
-        "【高危·EDUSRC·KEV】示例漏洞\n"
+        "【高危·EDUSRC·KEV】CVE-2026-10001 / CNVD-2026-20002 — 示例漏洞\n"
         "是什么：这是漏洞说明。\n"
         "为什么重要：影响面大。\n"
         "现在能做什么：尽快升级。\n"
         "状态：PoC 已公开\n"
+        "前提/不受影响：无特殊前提。\n"
+        "跟进：上期已报道，本期有补充\n"
         "→ https://example.com/vuln-1\n"
         "\n"
         "━━━━ 学术论文 ━━━━\n"
@@ -236,7 +263,16 @@ def test_daily_golden_output_with_summary_and_extended() -> None:
         "\n"
         "━━━━ 安全资讯 & CTF ━━━━\n"
         "\n"
-        "（本期未通过校验，暂缺）\n"
+        "📰 示例资讯\n"
+        "发生了什么：发生了什么。\n"
+        "为什么重要：为什么重要。\n"
+        "跟进：上期已报道\n"
+        "→ https://example.com/incident-1\n"
+        "\n"
+        "🏁 示例 CTF\n"
+        "发生了什么：CTF 发生了什么。\n"
+        "为什么重要：CTF 为什么重要。\n"
+        "→ https://example.com/incident-2\n"
         "\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
         "Powered by Claude Code | 自动生成\n"
@@ -244,6 +280,7 @@ def test_daily_golden_output_with_summary_and_extended() -> None:
     output = render_report(state)
     assert output == expected
     assert "学习点" not in output
+    assert "follow_up" not in output
     assert "2026-12-21" not in output  # daily vulnerability first_published is not rendered
 
 
@@ -371,6 +408,194 @@ def test_daily_tags_variants() -> None:
 
 
 # ---------------------------------------------------------------------------
+# cve_ids carry-over
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_line"),
+    [
+        ({"title": "普通标题"}, "【高危】普通标题"),
+        ({"title": "普通标题", "cve_ids": []}, "【高危】普通标题"),
+        (
+            {"title": "普通标题", "cve_ids": ["CVE-2026-10001"]},
+            "【高危】CVE-2026-10001 — 普通标题",
+        ),
+        (
+            {"title": "CVE-2026-10001 漏洞", "cve_ids": ["CVE-2026-10001"]},
+            "【高危】CVE-2026-10001 漏洞",
+        ),
+        (
+            {"title": "cve-2026-10001 漏洞", "cve_ids": ["CVE-2026-10001"]},
+            "【高危】cve-2026-10001 漏洞",
+        ),
+        (
+            {
+                "title": "CVE-2026-10001 漏洞",
+                "cve_ids": ["CVE-2026-10001", "CNVD-2026-20002"],
+            },
+            "【高危】CNVD-2026-20002 — CVE-2026-10001 漏洞",
+        ),
+        (
+            {
+                "title": "普通标题",
+                "cve_ids": [
+                    "CVE-2026-10001",
+                    "CNVD-2026-20002",
+                    "GHSA-h42g-x9f9-rgvr",
+                ],
+            },
+            "【高危】CVE-2026-10001 / CNVD-2026-20002 / GHSA-h42g-x9f9-rgvr — 普通标题",
+        ),
+        (
+            {"title": "普通标题", "cve_ids": ["CVE-2026-10001", "CVE-2026-10001"]},
+            "【高危】CVE-2026-10001 — 普通标题",
+        ),
+        (
+            # Title contains a longer identifier: CVE-2026-10001 is still missing.
+            {"title": "CVE-2026-100012 漏洞", "cve_ids": ["CVE-2026-10001"]},
+            "【高危】CVE-2026-10001 — CVE-2026-100012 漏洞",
+        ),
+    ],
+)
+def test_cve_ids_are_prefixed_only_when_missing_from_title(
+    overrides: dict[str, Any], expected_line: str
+) -> None:
+    state = archived_weekly()
+    state["sections"]["vulnerabilities"]["items"] = [vuln(**overrides)]
+    output = render_report(state)
+    assert f"\n{expected_line}\n" in output
+
+
+def test_cve_ids_prefix_combines_with_daily_tags() -> None:
+    state = archived_daily()
+    state["sections"]["vulnerabilities"]["items"] = [
+        vuln(
+            title="普通标题",
+            severity="high",
+            tags=["EDUSRC"],
+            cve_ids=["CVE-2026-10001", "CNVD-2026-20002"],
+        )
+    ]
+    output = render_report(state)
+    assert "【高危·EDUSRC】CVE-2026-10001 / CNVD-2026-20002 — 普通标题" in output
+
+
+# ---------------------------------------------------------------------------
+# follow_up reason visibility
+# ---------------------------------------------------------------------------
+
+
+def test_follow_up_reason_is_visible_for_vulnerability_between_preconditions_and_sources() -> None:
+    state = archived_weekly()
+    state["sections"]["vulnerabilities"]["items"] = [
+        vuln(follow_up=True, follow_up_reason="上期已报道。")
+    ]
+    output = render_report(state)
+    assert (
+        "\n状态：已发现在野利用\n"
+        "前提/不受影响：无特殊前提。\n"
+        "跟进：上期已报道。\n"
+        "→ https://example.com/vuln-1\n"
+    ) in output
+
+
+def test_follow_up_reason_is_visible_for_paper_after_boundary_or_why() -> None:
+    state = archived_weekly()
+    state["sections"]["papers"]["items"] = [
+        paper(follow_up=True, follow_up_reason="续报"),
+        paper(
+            title="有边界论文",
+            boundary="仅限模拟环境。",
+            follow_up=True,
+            follow_up_reason="继续跟踪",
+        ),
+    ]
+    output = render_report(state)
+    assert "\n为什么重要：揭示新风险。\n跟进：续报\n→ https://example.com/paper-1\n" in output
+    assert (
+        "\n边界：仅限模拟环境。\n跟进：继续跟踪\n→ https://example.com/paper-1\n"
+    ) in output
+
+
+def test_follow_up_reason_is_visible_for_incident_after_why() -> None:
+    state = archived_daily()
+    state["sections"]["news_ctf"]["items"] = [
+        incident(kind="news", follow_up=True, follow_up_reason="上期已报道")
+    ]
+    output = render_report(state)
+    assert (
+        "\n为什么重要：影响大量用户。\n"
+        "跟进：上期已报道\n"
+        "→ https://example.com/incident-1\n"
+    ) in output
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {},
+        {"follow_up": False, "follow_up_reason": "不应出现"},
+        {"follow_up": True},
+        {"follow_up": True, "follow_up_reason": ""},
+        {"follow_up": True, "follow_up_reason": "   "},
+        {"follow_up": "true", "follow_up_reason": "不应出现"},
+    ],
+)
+def test_follow_up_reason_is_not_rendered_without_true_and_non_blank_reason(
+    overrides: dict[str, Any],
+) -> None:
+    state = archived_weekly()
+    state["sections"]["vulnerabilities"]["items"] = [vuln(**overrides)]
+    output = render_report(state)
+    assert "跟进：" not in output
+    assert "不应出现" not in output
+
+
+# ---------------------------------------------------------------------------
+# Daily event kind prefixes and paper unknown time
+# ---------------------------------------------------------------------------
+
+
+def test_daily_event_kind_prefixes() -> None:
+    state = archived_daily()
+    state["sections"]["news_ctf"]["items"] = [
+        incident(title="资讯一", kind="news"),
+        incident(title="比赛一", kind="ctf"),
+        incident(title="无类型一"),
+    ]
+    output = render_report(state)
+    assert "\n📰 资讯一\n" in output
+    assert "\n🏁 比赛一\n" in output
+    assert "\n无类型一\n" in output
+    assert "📰 无类型一" not in output
+    assert "🏁 无类型一" not in output
+
+
+def test_weekly_ignores_kind_prefixes() -> None:
+    state = archived_weekly()
+    state["sections"]["incidents"]["items"] = [
+        incident(title="资讯一", kind="news"),
+        incident(title="比赛一", kind="ctf"),
+    ]
+    output = render_report(state)
+    assert "\n资讯一\n" in output
+    assert "\n比赛一\n" in output
+    assert "📰" not in output
+    assert "🏁" not in output
+
+
+def test_paper_unknown_first_published_shows_unconfirmed_time() -> None:
+    state = archived_daily()
+    state["sections"]["papers"]["items"] = [
+        paper(title="未知时间论文", venue="arXiv", first_published="unknown")
+    ]
+    output = render_report(state)
+    assert "未知时间论文（arXiv，时间未确认）" in output
+    assert "unknown" not in output
+
+
+# ---------------------------------------------------------------------------
 # Optional fields
 # ---------------------------------------------------------------------------
 
@@ -386,12 +611,12 @@ def test_empty_status_note_is_omitted(status_note: object) -> None:
     assert "状态：PoC 已公开（" not in output
 
 
-def test_absent_optional_fields_do_not_emit_labels() -> None:
+def test_optional_fields_do_not_emit_labels_when_absent() -> None:
     state = archived_weekly()
     state["sections"]["vulnerabilities"]["items"] = [vuln(status="disclosed")]
     state["sections"]["papers"]["items"] = [paper()]
     output = render_report(state)
-    assert "前提/不受影响：" not in output
+    assert "前提/不受影响：无特殊前提。" in output
     assert "边界：" not in output
     assert "\n状态：仅披露/已修复\n" in output
 
@@ -424,6 +649,18 @@ def test_failed_section_keeps_heading_and_placeholder_without_leaking_items() ->
     output = render_report(state)
     assert f"━━━━ 二、学术进展 ━━━━\n\n{PLACEHOLDER}\n\n━━━━ 三、安全事件" in output
     assert "不应出现的论文" not in output
+
+
+def test_daily_failed_section_renders_placeholder() -> None:
+    state = archived_daily()
+    state["sections"]["news_ctf"] = {
+        "status": "failed",
+        "items": [incident(title="不应出现的资讯")],
+        "empty_note": None,
+    }
+    output = render_report(state)
+    assert f"━━━━ 安全资讯 & CTF ━━━━\n\n{PLACEHOLDER}\n" in output
+    assert "不应出现的资讯" not in output
 
 
 def test_skipped_list_section_renders_placeholder() -> None:

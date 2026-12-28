@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from briefing.render import render_report
 from briefing.validate import (
     SectionValidation,
     ValidationResult,
@@ -22,6 +23,22 @@ VULN_URL = "https://example.com/vuln-a"
 PAPER_URL = "https://example.com/paper-a"
 INCIDENT_URL = "https://example.com/incident-a"
 EVIDENCE = (VULN_URL, PAPER_URL, INCIDENT_URL)
+
+# Hosts that Unicode/IDNA normalization or invisible characters can turn into
+# loopback/private addresses.  ``normalize_url`` must reject every one of them.
+IDNA_BYPASS_URLS = (
+    "http://localhost\u3002/x",  # ideographic full stop
+    "http://localhost\uff0e/x",  # fullwidth full stop
+    "http://localhost\uff61/x",  # halfwidth ideographic full stop
+    "http://127\u30020\u30020\u30021/x",
+    "http://\uff11\uff12\uff17.\uff10.\uff10.\uff11/x",  # fullwidth digits
+    "http://\uff4c\uff4f\uff43\uff41\uff4c\uff48\uff4f\uff53\uff54/x",  # fullwidth localhost
+    "http://sub\u3002localhost/x",
+    "http://local\u200bhost/x",  # zero-width space
+    "http://localhost\u00ad/x",  # soft hyphen
+    "http://127.0.0.1\u200b/x",
+    "http://10\u30020\u30020\u30021/x",
+)
 
 WEEKLY_SECTION_NAMES = ("vulnerabilities", "papers", "incidents", "judgment")
 DAILY_SECTION_NAMES = ("vulnerabilities", "papers", "news_ctf")
@@ -41,6 +58,7 @@ def vuln_item(**overrides: Any) -> dict[str, Any]:
         "why": "影响重要系统",
         "action": "尽快升级到修复版本",
         "status": "in_wild",
+        "preconditions": "无特殊前提。",
         "sources": [{"url": VULN_URL}],
     }
     item.update(overrides)
@@ -504,17 +522,40 @@ def test_unparseable_first_published_fails_section(value: str) -> None:
     assert result.sections["papers"].ok
 
 
-def test_weekly_rejects_unknown_first_published() -> None:
-    report = weekly_report(vulnerabilities=section([vuln_item(first_published="unknown")]))
+@pytest.mark.parametrize(
+    ("section_name", "builder"),
+    [
+        ("vulnerabilities", vuln_item),
+        ("papers", paper_item),
+        ("incidents", incident_item),
+    ],
+)
+def test_weekly_rejects_unknown_in_every_section(
+    section_name: str, builder: Any
+) -> None:
+    report = weekly_report(**{section_name: section([builder(first_published="unknown")])})
     result = _validate(report)
     _assert_section_fails(
         result,
-        "vulnerabilities",
-        "vulnerabilities[0].first_published",
+        section_name,
+        f"{section_name}[0].first_published",
         "周报不允许 first_published='unknown'",
         "仅日报可用",
     )
-    assert result.sections["papers"].ok
+    for other in WEEKLY_SECTION_NAMES:
+        if other != section_name:
+            assert result.sections[other].ok, other
+
+
+def test_daily_allows_unknown_first_published_in_every_section() -> None:
+    report = daily_report(
+        vulnerabilities=section([vuln_item(first_published="unknown")]),
+        papers=section([paper_item(first_published="unknown")]),
+        news_ctf=section([incident_item(first_published="unknown")]),
+    )
+    result = _validate(report, "daily")
+    _assert_ok(result)
+    assert all(item.item_count == 1 for item in result.sections.values())
 
 
 def test_daily_unknown_skips_window_but_still_checks_provenance() -> None:
@@ -609,6 +650,79 @@ def test_normalize_url_rejects_unsafe_or_malformed(raw: str) -> None:
         normalize_url(raw)
 
 
+@pytest.mark.parametrize("url", IDNA_BYPASS_URLS)
+def test_normalize_url_rejects_non_ascii_or_invisible_hosts(url: str) -> None:
+    with pytest.raises(ValueError, match="非 ASCII"):
+        normalize_url(url)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://xn--bcher-kva.example/a",
+        "https://xn--e1afmkfd.xn--p1ai/a",
+        "https://example.com/a",
+        "https://1.1.1.1/dns-query",
+        "https://[2606:4700:4700::1111]/a",
+    ],
+)
+def test_normalize_url_allows_ascii_and_punycode_hosts(url: str) -> None:
+    assert normalize_url(url) == url
+
+
+@pytest.mark.parametrize("url", IDNA_BYPASS_URLS)
+def test_validate_rejects_non_ascii_source_hosts(url: str) -> None:
+    report = weekly_report(vulnerabilities=section([vuln_item(sources=[{"url": url}])]))
+    result = _validate(report, evidence_urls=[url, *EVIDENCE])
+    _assert_section_fails(
+        result,
+        "vulnerabilities",
+        "vulnerabilities[0].sources[0].url",
+        "来源 URL 不安全",
+        "非 ASCII",
+        "不支持 IDN",
+    )
+    assert result.sections["papers"].ok
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://xn--bcher-kva.example/a",
+        "https://xn--e1afmkfd.xn--p1ai/a",
+        "https://example.com/a",
+        "https://1.1.1.1/dns-query",
+        "https://[2606:4700:4700::1111]/a",
+    ],
+)
+def test_validate_allows_ascii_and_punycode_source_hosts(url: str) -> None:
+    report = weekly_report(vulnerabilities=section([vuln_item(sources=[{"url": url}])]))
+    _assert_ok(_validate(report, evidence_urls=[url, *EVIDENCE]))
+
+
+def test_unicode_host_variants_do_not_poison_evidence_or_seen_history() -> None:
+    report = weekly_report(
+        vulnerabilities=section([vuln_item(sources=[{"url": "https://example.com/a"}])])
+    )
+    # A Unicode-lookalike URL in previous_reports is not normalized into the
+    # valid ASCII URL, so it does not mark the ASCII source as already seen.
+    _assert_ok(
+        _validate(
+            report,
+            evidence_urls=["https://example.com/a", *EVIDENCE],
+            previous_reports=["上期：https://example.com\u200b/a"],
+        )
+    )
+    # Likewise, a Unicode-host URL in evidence cannot satisfy the ASCII source.
+    result = _validate(report, evidence_urls=["https://example.com\u200b/a"])
+    _assert_section_fails(
+        result,
+        "vulnerabilities",
+        "vulnerabilities[0].sources[0].url",
+        "未出现在本次工具记录 evidence_urls 中",
+    )
+
+
 @pytest.mark.parametrize(
     ("evidence_url", "source_url"),
     [
@@ -645,6 +759,21 @@ def test_source_url_must_appear_in_evidence() -> None:
 
 
 @pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.com/search?onload=1",
+        "https://example.com/search?q=onerror%3D1&onload=1",
+        "https://example.com/search?onload=1&onerror=2",
+    ],
+)
+def test_source_url_query_containing_event_names_is_allowed(url: str) -> None:
+    # URL safety owns source URLs; the body HTML/event scan must not reject a
+    # legitimate query string just because it contains "onload=" / "onerror=".
+    report = weekly_report(vulnerabilities=section([vuln_item(sources=[{"url": url}])]))
+    _assert_ok(_validate(report, evidence_urls=[url, *EVIDENCE]))
+
+
+@pytest.mark.parametrize(
     ("url", "fragment"),
     [
         ("ftp://example.com/a", "只允许 http/https 协议"),
@@ -656,6 +785,8 @@ def test_source_url_must_appear_in_evidence() -> None:
         ("https://example.com/a\\b", "反斜杠"),
         ("javascript:alert(1)", "只允许 http/https 协议"),
         ("data:text/html,<script>alert(1)</script>", "只允许 http/https 协议"),
+        ("https://example.com/<script>alert(1)</script>", "HTML 标记字符"),
+        ("https://example.com/?q=<img/src=x/onerror=alert(1)>", "HTML 标记字符"),
     ],
 )
 def test_invalid_source_urls_are_rejected(url: str, fragment: str) -> None:
@@ -776,7 +907,7 @@ def test_reusing_seen_url_requires_follow_up() -> None:
         result,
         "vulnerabilities",
         "vulnerabilities[0].follow_up",
-        "复用了已见来源或 CVE 编号",
+        "复用了已见来源或漏洞编号",
         f"已见 URL: {VULN_URL}",
         "必须设置 follow_up=true 并提供非空 follow_up_reason",
     )
@@ -823,7 +954,7 @@ def test_reusing_seen_url_with_follow_up_needs_non_blank_reason(reason: object) 
         result,
         "vulnerabilities",
         "vulnerabilities[0].follow_up_reason",
-        "复用已见来源或 CVE 编号",
+        "复用已见来源或漏洞编号",
         "follow_up_reason 不能为空",
     )
 
@@ -838,14 +969,14 @@ def test_reusing_seen_cve_requires_follow_up() -> None:
         result,
         "vulnerabilities",
         "vulnerabilities[0].follow_up",
-        "已见 CVE: CVE-2026-12345",
+        "已见漏洞编号: CVE-2026-12345",
     )
 
     by_ids = weekly_report(
         vulnerabilities=section([vuln_item(cve_ids=["CVE-2026-12345"])])
     )
     result = _validate(by_ids, previous_reports=[previous])
-    _assert_section_fails(result, "vulnerabilities", "已见 CVE: CVE-2026-12345")
+    _assert_section_fails(result, "vulnerabilities", "已见漏洞编号: CVE-2026-12345")
 
     follow_up = weekly_report(
         vulnerabilities=section(
@@ -859,6 +990,129 @@ def test_reusing_seen_cve_requires_follow_up() -> None:
         )
     )
     _assert_ok(_validate(follow_up, previous_reports=[previous]))
+
+
+@pytest.mark.parametrize(
+    ("previous_id", "item_id", "normalized_id"),
+    [
+        ("CNVD-2026-12345", "CNVD-2026-12345", "CNVD-2026-12345"),
+        ("cnvd-2026-12345", "CNVD-2026-12345", "CNVD-2026-12345"),
+        ("CNNVD-202601-1234", "CNNVD-202601-1234", "CNNVD-202601-1234"),
+        ("cnnvd-202601-1234", "CNNVD-202601-1234", "CNNVD-202601-1234"),
+        ("CNNVD-2026-32826384", "CNNVD-2026-32826384", "CNNVD-2026-32826384"),
+        ("GHSA-h42g-x9f9-rgvr", "GHSA-H42G-X9F9-RGVR", "GHSA-H42G-X9F9-RGVR"),
+        ("ghsa-h42g-x9f9-rgvr", "GHSA-h42g-x9f9-rgvr", "GHSA-H42G-X9F9-RGVR"),
+    ],
+)
+def test_reusing_seen_cnvd_cnnvd_ghsa_ids_requires_follow_up(
+    previous_id: str, item_id: str, normalized_id: str
+) -> None:
+    previous = f"上一期提到 {previous_id}。"
+    report = weekly_report(vulnerabilities=section([vuln_item(cve_ids=[item_id])]))
+    result = _validate(report, previous_reports=[previous])
+    _assert_section_fails(
+        result,
+        "vulnerabilities",
+        "vulnerabilities[0].follow_up",
+        "复用了已见来源或漏洞编号",
+        f"已见漏洞编号: {normalized_id}",
+    )
+    follow_up = weekly_report(
+        vulnerabilities=section(
+            [
+                vuln_item(
+                    cve_ids=[item_id],
+                    follow_up=True,
+                    follow_up_reason="上期已报道，本期有更新",
+                )
+            ]
+        )
+    )
+    _assert_ok(_validate(follow_up, previous_reports=[previous]))
+
+
+def test_reusing_seen_cnvd_id_in_title_requires_follow_up() -> None:
+    previous = "上一期提到 CNVD-2026-12345。"
+    report = weekly_report(
+        vulnerabilities=section([vuln_item(title="CNVD-2026-12345 的新进展")])
+    )
+    result = _validate(report, previous_reports=[previous])
+    _assert_section_fails(
+        result,
+        "vulnerabilities",
+        "vulnerabilities[0].follow_up",
+        "已见漏洞编号: CNVD-2026-12345",
+    )
+
+
+def test_rendered_history_carries_cve_ids_into_next_dedupe() -> None:
+    issue1 = weekly_report(
+        vulnerabilities=section(
+            [
+                vuln_item(
+                    title="示例漏洞",
+                    cve_ids=["CNVD-2026-12345"],
+                    sources=[{"url": "https://example.com/issue-1"}],
+                )
+            ]
+        ),
+        papers=section([], "本期无论文。"),
+        incidents=section([], "本期无事件。"),
+        judgment=None,
+    )
+    _assert_ok(_validate(issue1, evidence_urls=["https://example.com/issue-1"]))
+    archived = {
+        "schema_version": 1,
+        "report_type": "weekly",
+        "publish_date": "2026-12-26",
+        "window": {"start": WINDOW_START.isoformat(), "end": WINDOW_END.isoformat()},
+        "sections": {
+            "vulnerabilities": {
+                "status": "ok",
+                "items": issue1["vulnerabilities"]["items"],
+                "empty_note": None,
+            },
+            "papers": {"status": "ok", "items": [], "empty_note": "本期无论文。"},
+            "incidents": {"status": "ok", "items": [], "empty_note": "本期无事件。"},
+        },
+    }
+    rendered = render_report(archived)
+    assert "CNVD-2026-12345 — 示例漏洞" in rendered
+
+    issue2 = weekly_report(
+        vulnerabilities=section(
+            [
+                vuln_item(
+                    title="同一漏洞的新进展",
+                    cve_ids=["CNVD-2026-12345"],
+                    sources=[{"url": "https://example.com/issue-2"}],
+                )
+            ]
+        ),
+        papers=section([], "本期无论文。"),
+        incidents=section([], "本期无事件。"),
+        judgment=None,
+    )
+    second = _validate(
+        issue2,
+        evidence_urls=["https://example.com/issue-2"],
+        previous_reports=[rendered],
+    )
+    _assert_section_fails(
+        second,
+        "vulnerabilities",
+        "vulnerabilities[0].follow_up",
+        "已见漏洞编号: CNVD-2026-12345",
+    )
+    issue2["vulnerabilities"]["items"][0].update(
+        {"follow_up": True, "follow_up_reason": "上期已报道，本期有更新"}
+    )
+    third = _validate(
+        issue2,
+        evidence_urls=["https://example.com/issue-2"],
+        previous_reports=[rendered],
+    )
+    _assert_ok(third)
 
 
 def test_new_item_not_reusing_previous_passes() -> None:
@@ -907,7 +1161,7 @@ def test_daily_unknown_forbids_reusing_seen_url_even_with_follow_up() -> None:
         result,
         "vulnerabilities",
         "vulnerabilities[0].first_published",
-        "first_published 为 unknown 的条目不得复用已见来源或 CVE 编号",
+        "first_published 为 unknown 的条目不得复用已见来源或漏洞编号",
         f"已见 URL: {VULN_URL}",
     )
 
@@ -917,7 +1171,7 @@ def test_daily_unknown_forbids_reusing_seen_url_even_with_follow_up() -> None:
     _assert_section_fails(
         still_rejected,
         "vulnerabilities",
-        "first_published 为 unknown 的条目不得复用已见来源或 CVE 编号",
+        "first_published 为 unknown 的条目不得复用已见来源或漏洞编号",
     )
 
     # A dated item may reuse the same URL as a follow-up.
@@ -941,8 +1195,8 @@ def test_daily_unknown_forbids_reusing_seen_cve_even_with_follow_up() -> None:
     _assert_section_fails(
         result,
         "vulnerabilities",
-        "first_published 为 unknown 的条目不得复用已见来源或 CVE 编号",
-        "已见 CVE: CVE-2026-12345",
+        "first_published 为 unknown 的条目不得复用已见来源或漏洞编号",
+        "已见漏洞编号: CVE-2026-12345",
     )
     item["first_published"] = "2026-12-22"
     _assert_ok(_validate(report, "daily", previous_reports=[previous]))
@@ -954,6 +1208,39 @@ def test_daily_unknown_with_new_sources_passes() -> None:
     _assert_ok(
         _validate(report, "daily", previous_reports=["上一期：https://example.com/other"])
     )
+
+
+def test_daily_unknown_cannot_be_follow_up_even_with_new_url_and_reason() -> None:
+    report = daily_report()
+    item = report["vulnerabilities"]["items"][0]
+    item.update(
+        {
+            "first_published": "unknown",
+            "follow_up": True,
+            "follow_up_reason": "上期有类似内容",
+        }
+    )
+    # No reuse at all: only the follow_up flag is wrong.
+    result = _validate(report, "daily", previous_reports=[])
+    _assert_section_fails(
+        result,
+        "vulnerabilities",
+        "vulnerabilities[0].follow_up",
+        "first_published 为 unknown 的条目不得设置 follow_up=true",
+    )
+    assert result.sections["papers"].ok
+
+    item.pop("follow_up_reason")
+    missing_reason = _validate(report, "daily", previous_reports=[])
+    _assert_section_fails(
+        missing_reason,
+        "vulnerabilities",
+        "vulnerabilities[0].follow_up",
+        "不得设置 follow_up=true",
+    )
+
+    item["follow_up"] = False
+    _assert_ok(_validate(report, "daily", previous_reports=[]))
 
 
 def test_evidence_urls_accepts_iterator() -> None:
@@ -1079,7 +1366,8 @@ def test_item_counts_at_limit_pass() -> None:
     ("section_name", "builder", "field"),
     [
         *[("vulnerabilities", vuln_item, field) for field in (
-            "title", "severity", "first_published", "what", "why", "action", "status", "sources"
+            "title", "severity", "first_published", "what", "why", "action", "status",
+            "preconditions", "sources",
         )],
         *[("papers", paper_item, field) for field in (
             "title", "venue", "first_published", "contribution", "why", "sources"
@@ -1123,6 +1411,7 @@ def test_daily_news_ctf_required_fields(field: str) -> None:
         ("status", "fixed", "取值必须是 in_wild / poc / disclosed / disputed / unknown 之一"),
         ("follow_up", "yes", "类型应为 boolean（实际为 string）"),
         ("title", "   ", "不能为空或仅空白"),
+        ("preconditions", "   ", "不能为空或仅空白"),
     ],
 )
 def test_vulnerability_field_validation(
@@ -1165,10 +1454,51 @@ def test_incident_kind_enum_and_paper_optional_types() -> None:
         ("follow_up_reason", 1, "vulnerabilities[0].follow_up_reason: 类型应为 string"),
     ],
 )
-def test_optional_field_types(field: str, value: object, fragment: str) -> None:
+def test_vulnerability_field_type_errors(field: str, value: object, fragment: str) -> None:
     report = weekly_report(vulnerabilities=section([vuln_item(**{field: value})]))
     result = _validate(report)
     _assert_section_fails(result, "vulnerabilities", fragment)
+
+
+@pytest.mark.parametrize("status_note", [None, "", "   "])
+def test_disputed_requires_non_blank_status_note(status_note: object) -> None:
+    item = vuln_item(status="disputed")
+    if status_note is not None:
+        item["status_note"] = status_note
+    result = _validate(weekly_report(vulnerabilities=section([item])))
+    _assert_section_fails(
+        result,
+        "vulnerabilities",
+        "vulnerabilities[0].status_note",
+        "status 为 disputed 时必须提供非空 status_note",
+    )
+    assert result.sections["papers"].ok
+
+
+def test_disputed_with_status_note_passes() -> None:
+    report = weekly_report(
+        vulnerabilities=section(
+            [vuln_item(status="disputed", status_note="官方与研究者对影响范围存在争议")]
+        )
+    )
+    _assert_ok(_validate(report))
+
+
+def test_non_disputed_status_does_not_require_status_note() -> None:
+    report = weekly_report(vulnerabilities=section([vuln_item(status="in_wild")]))
+    _assert_ok(_validate(report))
+
+
+def test_missing_preconditions_fails_via_schema() -> None:
+    item = vuln_item()
+    del item["preconditions"]
+    result = _validate(weekly_report(vulnerabilities=section([item])))
+    _assert_section_fails(
+        result,
+        "vulnerabilities",
+        "vulnerabilities[0]: 缺少必填字段 preconditions",
+    )
+    assert result.sections["papers"].ok
 
 
 @pytest.mark.parametrize(
@@ -1302,6 +1632,7 @@ def test_daily_extended_false_and_valid_summary_pass() -> None:
         ("<!DOCTYPE html>", "原始 HTML 标签"),
         ("<!-- 注释 -->", "原始 HTML 标签"),
         ("点击 onerror=alert(1)", "HTML 事件属性"),
+        ("点击 onload=alert(1)", "HTML 事件属性"),
         ("<a href=javascript:alert(1)>x</a>", "原始 HTML 标签"),
         ("javascript:alert(1)", "javascript:/data: 链接"),
         ("data:text/html;base64,PHNjcmlwdD4=", "javascript:/data: 链接"),

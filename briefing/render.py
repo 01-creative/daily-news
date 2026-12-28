@@ -20,11 +20,21 @@ payload::
 
 Rendering is pure: no network, no model, no mutation of the input.  Text fields
 are emitted verbatim (no escaping or rewriting); callers guarantee they were
-validated.  ``follow_up`` / ``follow_up_reason``, ``cve_ids``, ``tags`` (weekly),
-``kind``, ``sources[].title`` and ``deep_dive`` are not expanded into the
-report.  List sections whose status is not ``"ok"`` (``failed`` or ``skipped``)
-keep their heading and show ``FAILED_SECTION_NOTE``; a weekly ``judgment`` that
-is missing or not ``"ok"`` is omitted entirely.
+validated.  Visibility rules:
+
+* ``cve_ids`` missing from a vulnerability title are prefixed to the title
+  (``CVE-... / CNVD-... — <title>``) so later reports keep the identifiers.
+* daily ``kind`` prefixes events with ``📰 `` (news) or ``🏁 `` (ctf); weekly
+  ``kind`` is ignored.
+* ``follow_up_reason`` is rendered as ``跟进：<reason>`` when ``follow_up`` is
+  true and the reason is non-blank.
+* a paper with ``first_published == "unknown"`` renders ``时间未确认``.
+* ``sources[].title``, weekly ``tags``, ``deep_dive`` and ``follow_up`` without
+  a usable reason are not expanded.
+
+List sections whose status is not ``"ok"`` (``failed`` or ``skipped``) keep
+their heading and show ``FAILED_SECTION_NOTE``; a weekly ``judgment`` that is
+missing or not ``"ok"`` is omitted entirely.
 
 Invalid archived state (unknown report type, missing header data, malformed
 sections) raises ``ValueError``.
@@ -32,6 +42,7 @@ sections) raises ``ValueError``.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from typing import Any
@@ -120,6 +131,48 @@ def _sources_lines(item: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def _identifier_present(identifier: str, title: str) -> bool:
+    pattern = rf"(?<![A-Za-z0-9]){re.escape(identifier)}(?![A-Za-z0-9])"
+    return re.search(pattern, title, re.IGNORECASE) is not None
+
+
+def _missing_vulnerability_ids(item: Mapping[str, Any], title: str) -> list[str]:
+    """``cve_ids`` not already present in the title, order preserved, de-duplicated."""
+    raw_ids = item.get("cve_ids")
+    if not isinstance(raw_ids, list):
+        return []
+    missing: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_ids:
+        if not isinstance(raw, str):
+            continue
+        identifier = raw.strip()
+        if not identifier:
+            continue
+        key = identifier.upper()
+        if key in seen:
+            continue
+        seen.add(key)
+        if not _identifier_present(identifier, title):
+            missing.append(identifier)
+    return missing
+
+
+def _follow_up_lines(item: Mapping[str, Any]) -> list[str]:
+    if item.get("follow_up") is not True:
+        return []
+    reason = item.get("follow_up_reason")
+    if isinstance(reason, str) and reason.strip():
+        return [f"跟进：{reason}"]
+    return []
+
+
+def _published_display(value: object) -> str:
+    if value == "unknown":
+        return "时间未确认"
+    return value if isinstance(value, str) else str(value)
+
+
 def _render_vulnerability(item: Mapping[str, Any], *, daily: bool) -> list[str]:
     severity = SEVERITY_LABELS.get(item["severity"], str(item["severity"]))
     labels = [severity]
@@ -127,8 +180,11 @@ def _render_vulnerability(item: Mapping[str, Any], *, daily: bool) -> list[str]:
         tags = item.get("tags")
         if isinstance(tags, list):
             labels.extend(str(tag) for tag in tags)
+    title = item["title"]
+    missing_ids = _missing_vulnerability_ids(item, title)
+    display_title = f"{' / '.join(missing_ids)} — {title}" if missing_ids else title
     lines = [
-        f"【{'·'.join(labels)}】{item['title']}",
+        f"【{'·'.join(labels)}】{display_title}",
         f"是什么：{item['what']}",
         f"为什么重要：{item['why']}",
         f"现在能做什么：{item['action']}",
@@ -142,29 +198,39 @@ def _render_vulnerability(item: Mapping[str, Any], *, daily: bool) -> list[str]:
     preconditions = item.get("preconditions")
     if isinstance(preconditions, str) and preconditions:
         lines.append(f"前提/不受影响：{preconditions}")
+    lines.extend(_follow_up_lines(item))
     lines.extend(_sources_lines(item))
     return lines
 
 
 def _render_paper(item: Mapping[str, Any]) -> list[str]:
     lines = [
-        f"{item['title']}（{item['venue']}，{item['first_published']}）",
+        f"{item['title']}（{item['venue']}，{_published_display(item['first_published'])}）",
         f"贡献：{item['contribution']}",
         f"为什么重要：{item['why']}",
     ]
     boundary = item.get("boundary")
     if isinstance(boundary, str) and boundary:
         lines.append(f"边界：{boundary}")
+    lines.extend(_follow_up_lines(item))
     lines.extend(_sources_lines(item))
     return lines
 
 
-def _render_incident(item: Mapping[str, Any]) -> list[str]:
+def _render_incident(item: Mapping[str, Any], *, daily: bool) -> list[str]:
+    prefix = ""
+    if daily:
+        kind = item.get("kind")
+        if kind == "news":
+            prefix = "📰 "
+        elif kind == "ctf":
+            prefix = "🏁 "
     lines = [
-        item["title"],
+        f"{prefix}{item['title']}",
         f"发生了什么：{item['what']}",
         f"为什么重要：{item['why']}",
     ]
+    lines.extend(_follow_up_lines(item))
     lines.extend(_sources_lines(item))
     return lines
 
@@ -190,7 +256,7 @@ def _list_section_block(
         elif name == "papers":
             body.extend(_render_paper(item))
         else:
-            body.extend(_render_incident(item))
+            body.extend(_render_incident(item, daily=daily))
 
     if not body:
         empty_note = section.get("empty_note")
