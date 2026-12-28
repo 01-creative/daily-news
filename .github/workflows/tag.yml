@@ -23,7 +23,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag="snapshot-$(date -u +%Y.%m.%d)-${GITHUB_RUN_NUMBER}"
+          tag="snapshot-$(date +%Y.%m.%d)-${GITHUB_RUN_NUMBER}"
           if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
             echo "Tag $tag already exists"
             exit 0
