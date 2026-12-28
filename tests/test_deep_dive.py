@@ -451,6 +451,21 @@ def test_segment_rejects_legacy_labels(
     assert fragment in str(excinfo.value)
 
 
+def test_plan_topic_title_rejects_legacy_label() -> None:
+    payload = _payload(
+        _segment(),
+        topic=_topic(title="标题：Artex 专题"),
+    )
+    with pytest.raises(DeepDiveError, match="不得以字段标签开头") as excinfo:
+        validate_deep_dive_output(
+            payload,
+            previous_plan=initial_plan(date(2026, 12, 19)),
+            publish_date=WHEN,
+            evidence_urls={SOURCE},
+        )
+    assert "plan.topic.title" in str(excinfo.value)
+
+
 def test_prompt_substitution_is_single_pass_for_untrusted_data() -> None:
     plan = _previous_with_one_segment()
     plan["topics"][0]["title"] = "标题 <<SEEDS>>"
