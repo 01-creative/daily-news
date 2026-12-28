@@ -421,3 +421,17 @@ def test_segment_sources_must_be_public_and_normalized() -> None:
             publish_date=WHEN,
             evidence_urls={"http://127.0.0.1/private"},
         )
+
+
+def test_source_titles_are_accepted_and_dropped_from_archive() -> None:
+    payload = _payload(
+        _segment(sources=[{"url": SOURCE, "title": "来源标题"}])
+    )
+    archive, _plan, _skip = validate_deep_dive_output(
+        payload,
+        previous_plan=initial_plan(date(2026, 12, 19)),
+        publish_date=WHEN,
+        evidence_urls={SOURCE},
+    )
+    assert archive is not None
+    assert archive["sources"] == [{"url": SOURCE}]

@@ -116,7 +116,10 @@ PLAN_SCHEMA: dict[str, Any] = {
                     "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,39}$"},
                     "title": {"type": "string", "maxLength": 160},
                     "seed": {"type": "string", "maxLength": 40},
+                    "status": {"type": "string"},
                     "target_segments": {"type": "integer", "minimum": 1, "maximum": 4},
+                    "segments_done": {"type": "integer"},
+                    "started": {"type": ["string", "null"]},
                     "summary": {"type": "string", "maxLength": 800},
                     "covered": {"type": "array", "maxItems": 12, "items": {"type": "string"}},
                     "next_plan": {"type": "string", "maxLength": 800},
@@ -138,7 +141,11 @@ PLAN_SCHEMA: dict[str, Any] = {
                 },
             },
         },
-        "history": {"type": "array", "maxItems": MAX_HISTORY},
+        "history": {
+            "type": "array",
+            "maxItems": MAX_HISTORY,
+            "description": "由程序维护；可回传现有值，程序会重算",
+        },
     },
 }
 
@@ -212,8 +219,8 @@ def _url_list(value: object, label: str, *, max_items: int, required: bool = Fal
     urls: list[str] = []
     for index, raw in enumerate(value):
         if isinstance(raw, Mapping):
-            if set(raw) != {"url"}:
-                raise DeepDiveError(f"{label}[{index}] 只允许 url 字段")
+            if set(raw) - {"url", "title"} or "url" not in raw:
+                raise DeepDiveError(f"{label}[{index}] 只允许 url/title 字段")
             raw = raw.get("url")
         urls.append(_url(raw, f"{label}[{index}].url"))
     return urls
