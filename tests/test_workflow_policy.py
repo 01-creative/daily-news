@@ -30,3 +30,9 @@ def test_every_workflow_declares_permissions() -> None:
         if not re.search(r"^permissions:\s*$", workflow.read_text(encoding="utf-8"), re.MULTILINE)
     ]
     assert violations == []
+
+
+def test_ci_workflow_is_read_only() -> None:
+    text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+    assert re.search(r"^permissions:\n  contents: read$", text, re.MULTILINE)
+    assert "contents: write" not in text

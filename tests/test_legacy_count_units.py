@@ -18,7 +18,7 @@ def test_counts_cjk_characters_and_english_words() -> None:
 
 def test_ignores_urls_punctuation_whitespace_and_markdown() -> None:
     text = "**安全**：见 https://example.com/a-b?x=1（ABC_def 2.0）\n\n！"
-    assert MODULE.count_units(text) == 4
+    assert MODULE.count_units(text) == 5
 
 
 def test_english_identifier_is_one_word() -> None:

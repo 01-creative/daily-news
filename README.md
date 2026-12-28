@@ -11,7 +11,7 @@
 
 - `ctf-training/周报/`、`ctf-training/日报/`：历史报告
 - `scripts/daily-briefing/`：旧版脚本（待迁移后删除）
-- `.github/workflows/`：CI、快照 tag 与（迁移完成前的）旧周报工作流
+- `.github/workflows/`：CI 与快照 tag
 - `tests/`：测试
 
 ## 本地开发

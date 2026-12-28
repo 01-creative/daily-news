@@ -12,7 +12,7 @@ MAX_UNITS = 5000
 
 def count_units(text: str) -> int:
     """汉字逐字计 1，英文/数字连续串计 1 词；URL、标点、空白、Markdown 符号不计。"""
-    text = re.sub(r"https?://\S+", " ", text)
+    text = re.sub(r"https?://[^\s\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]+", " ", text)
     cjk = len(re.findall(r"[\u3400-\u4dbf\u4e00-\u9fff]", text))
     words = len(re.findall(r"[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*", text))
     return cjk + words
