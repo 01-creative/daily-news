@@ -10,6 +10,9 @@ Every template must contain all six; any missing placeholder, unknown
 placeholder, or known placeholder left in the rendered prompt is an error
 (never silently left in the model prompt).  Times are formatted in the
 timezone of the passed aware ``datetime`` (no implicit conversion).
+
+The experimental long-form prompt lives in ``briefing/prompts/deep_dive.md``
+and is rendered by :func:`briefing.deep_dive.build_deep_dive_prompt`.
 """
 
 from __future__ import annotations

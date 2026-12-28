@@ -32,6 +32,11 @@ ARTIFACT_FILES: tuple[str, ...] = (
     "audit/run.json",
 )
 
+#: Optional weekly artifact for the experimental long-form deep dive.  It is
+#: not part of the required four files and has a date-less repository path.
+DEEP_DIVE_PLAN_ARTIFACT = "deep-dive-plan.json"
+DEEP_DIVE_PLAN_REPO_PATH = "content/deep-dive-plan.json"
+
 
 class PublishError(RuntimeError):
     """Publish could not complete; message is safe to show in logs."""
@@ -81,13 +86,30 @@ def artifact_mapping(report_type: str, publish_date: date) -> tuple[ArtifactMapp
     )
 
 
+def plan_artifact_mapping(report_type: str) -> ArtifactMapping | None:
+    """Optional weekly deep-dive plan mapping; ``None`` for other report types."""
+    _validate_report_type(report_type)
+    if report_type != "weekly":
+        return None
+    return ArtifactMapping(DEEP_DIVE_PLAN_ARTIFACT, DEEP_DIVE_PLAN_REPO_PATH)
+
+
 def validate_artifact(
     artifact_dir: Path, *, report_type: str, publish_date: date
 ) -> tuple[ArtifactMapping, ...]:
-    """Require exactly the four expected regular files (no symlinks/extras)."""
+    """Validate the artifact directory and return the allowed mapping.
+
+    The four files from ``artifact_mapping`` are always required.  For weekly
+    reports, ``deep-dive-plan.json`` is accepted (and appended to the returned
+    mapping) when present; any other file is rejected.  Daily reports reject
+    the plan file as an unknown extra.  Symlinks and path escapes are rejected.
+    """
     mapping = artifact_mapping(report_type, publish_date)
+    plan_mapping = plan_artifact_mapping(report_type)
+    allowed = {m.artifact_rel for m in mapping}
+    if plan_mapping is not None:
+        allowed.add(plan_mapping.artifact_rel)
     root = artifact_dir.resolve()
-    expected = {m.artifact_rel for m in mapping}
     if not artifact_dir.is_dir():
         raise PublishError(f"发布产物目录不存在: {artifact_dir}")
     found: set[str] = set()
@@ -100,12 +122,15 @@ def validate_artifact(
         resolved = path.resolve()
         if not resolved.is_relative_to(root):
             raise PublishError(f"发布产物路径越界: {rel}")
-        if rel not in expected:
+        if rel not in allowed:
             raise PublishError(f"发布产物包含未知文件: {rel}")
         found.add(rel)
+    expected = {m.artifact_rel for m in mapping}
     missing = sorted(expected - found)
     if missing:
         raise PublishError(f"发布产物缺少文件: {', '.join(missing)}")
+    if plan_mapping is not None and plan_mapping.artifact_rel in found:
+        return (*mapping, plan_mapping)
     return mapping
 
 
@@ -448,9 +473,11 @@ def run_publish(
 
     # 先校验产物并扫描密钥，再等待发布时间：无效产物应尽快失败并立即记录失败状态。
     try:
-        validate_artifact(artifact_dir, report_type=report_type, publish_date=publish_date)
+        mapping = validate_artifact(
+            artifact_dir, report_type=report_type, publish_date=publish_date
+        )
         scan_files_for_secrets(
-            (artifact_dir / rel for rel in ARTIFACT_FILES),
+            (artifact_dir / item.artifact_rel for item in mapping),
             exact_values=(token, webhook),
         )
     except SecretLeakError:

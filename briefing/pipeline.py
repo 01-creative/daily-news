@@ -24,6 +24,18 @@ from jsonschema import Draft202012Validator
 from briefing import schemas
 from briefing.claude import evidence_urls, extract_json_object, summarize_tool_call
 from briefing.config import UpdateConfig, load_update_config
+from briefing.deep_dive import MAX_UNITS as DEEP_DIVE_MAX_UNITS
+from briefing.deep_dive import (
+    MIN_REMAINING_TOKENS,
+    DeepDiveError,
+    build_deep_dive_prompt,
+    has_published_for_date,
+    load_plan,
+    plan_content_changed,
+    previous_deep_dive_segments,
+    validate_deep_dive_output,
+)
+from briefing.deep_dive import MIN_UNITS as DEEP_DIVE_MIN_UNITS
 from briefing.prompts import build_prompt, build_repair_prompt, prompt_sha256
 from briefing.render import render_report
 from briefing.sandbox import Sandbox, SandboxError, default_agent_timeout, default_image
@@ -356,6 +368,206 @@ def _tool_log_entries(runs: Sequence[tuple[str, Any]]) -> list[dict[str, Any]]:
     return entries
 
 
+def _nonneg_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _main_usage_totals(
+    usage_snapshot: Mapping[str, Any], runs: Sequence[tuple[str, Any]]
+) -> tuple[int | None, int | None]:
+    """Main/repair token totals with fallback to the latest run when /usage lagged."""
+    snapshot_total = _nonneg_int(usage_snapshot.get("total_tokens"))
+    snapshot_requests = _nonneg_int(usage_snapshot.get("requests"))
+    run_totals = [
+        _nonneg_int(getattr(run, "usage_total", None))
+        for phase, run in runs
+        if phase in ("main", "repair")
+    ]
+    run_requests = [
+        _nonneg_int(getattr(run, "usage_requests_delta", None))
+        for phase, run in runs
+        if phase in ("main", "repair")
+    ]
+    known_totals = [value for value in [snapshot_total, *run_totals] if value is not None]
+    total = max(known_totals) if known_totals else None
+    request_sum = sum(value for value in run_requests if value is not None)
+    # Snapshot may lag a repair; run deltas are the freshest lower bound.
+    if snapshot_requests is not None:
+        requests = max(snapshot_requests, request_sum)
+    elif run_requests and any(value is not None for value in run_requests):
+        requests = request_sum
+    else:
+        requests = None
+    return total, requests
+
+
+def _run_deep_dive(
+    *,
+    context: Mapping[str, Any],
+    cfg: UpdateConfig,
+    repo_root: Path,
+    raw_dir: Path,
+    image_name: str,
+    api_key: str,
+    model: str,
+    main_usage: Mapping[str, Any],
+    runs: list[tuple[str, Any]],
+    attempts: list[dict[str, Any]],
+    evidence: set[str],
+) -> dict[str, Any]:
+    """Run the optional long-form call in a second sandbox sharing the budget.
+
+    Any failure skips only the deep dive; the main report is already accepted.
+    """
+    result: dict[str, Any] = {
+        "status": "skipped",
+        "skip_reason": None,
+        "archive": None,
+        "plan": None,
+        "plan_changed": False,
+        "units": None,
+        "usage": {},
+        "prompt_sha256": None,
+        "remaining_before": None,
+        "usage_attempted": False,
+    }
+    publish_date = context["publish_date"]
+    try:
+        previous_plan = load_plan(repo_root, publish_date=publish_date)
+    except DeepDiveError as exc:
+        result["skip_reason"] = f"深读计划读取/校验失败: {exc}"
+        return result
+    if has_published_for_date(previous_plan, publish_date):
+        result["skip_reason"] = "本周已发布过长篇解读（重跑跳过）"
+        return result
+    main_total, _main_requests = _main_usage_totals(main_usage, runs)
+    if main_total is None:
+        result["skip_reason"] = "无法确认主报告 token 用量，跳过长篇解读"
+        return result
+    remaining = cfg.max_tokens - main_total
+    result["remaining_before"] = remaining
+    if remaining < MIN_REMAINING_TOKENS:
+        result["skip_reason"] = (
+            f"token 预算不足（剩余 {max(remaining, 0)}，低于 {MIN_REMAINING_TOKENS}）"
+        )
+        return result
+    try:
+        previous_segments = previous_deep_dive_segments(repo_root, publish_date=publish_date)
+        prompt = build_deep_dive_prompt(
+            plan=previous_plan,
+            previous_segments=previous_segments,
+            publish_at=context["publish_at"],
+            window_start=context["window_start"],
+            window_end=context["window_end"],
+            timezone=cfg.timezone,
+        )
+    except DeepDiveError as exc:
+        result["skip_reason"] = f"深读提示词构建失败: {exc}"
+        return result
+    result["prompt_sha256"] = prompt_sha256(prompt)
+    deep_timeout = _env_int(
+        "BRIEFING_DEEP_DIVE_TIMEOUT_SECONDS", 600, minimum=120, maximum=1200
+    )
+    deep_usage: dict[str, Any] = {}
+    run = None
+    sandbox_error: str | None = None
+    try:
+        result["usage_attempted"] = True
+        with Sandbox(
+            image=image_name,
+            run_dir=raw_dir,
+            api_key=api_key,
+            max_tokens=remaining,
+            model=model,
+            agent_timeout_seconds=deep_timeout,
+        ) as deep_sandbox:
+            try:
+                run = deep_sandbox.run_agent(
+                    phase="deep_dive",
+                    prompt=prompt,
+                    timeout_seconds=deep_timeout,
+                )
+            finally:
+                try:
+                    deep_usage = deep_sandbox.usage()
+                except SandboxError:
+                    pass
+    except Exception as exc:  # keep main publishable on any transport failure
+        sandbox_error = type(exc).__name__
+    if run is not None:
+        # /usage can fail/lag after an agent run; the run's own totals are the
+        # fresh lower bound.  If neither is usable, keep usage unknown rather
+        # than reporting main-only totals as actual.
+        if _nonneg_int(deep_usage.get("total_tokens")) is None:
+            fallback_total = _nonneg_int(getattr(run, "usage_total", None))
+            fallback_requests = _nonneg_int(
+                getattr(run, "usage_requests_delta", None)
+            )
+            if fallback_total is not None:
+                deep_usage = {
+                    "total_tokens": fallback_total,
+                    "requests": fallback_requests,
+                }
+        elif _nonneg_int(deep_usage.get("requests")) is None:
+            fallback_requests = _nonneg_int(
+                getattr(run, "usage_requests_delta", None)
+            )
+            if fallback_requests is not None:
+                deep_usage = {**deep_usage, "requests": fallback_requests}
+    result["usage"] = deep_usage
+    if sandbox_error is not None:
+        result["skip_reason"] = f"深读沙箱失败（{sandbox_error}）"
+        return result
+    if run is None:
+        result["skip_reason"] = "深读代理未返回结果"
+        return result
+    runs.append(("deep_dive", run))
+    session = run.session
+    if session is None:
+        result["skip_reason"] = "深读代理没有可解析的会话"
+        return result
+    evidence.update(evidence_urls(session))
+    result_text = session.result_text or ""
+    outcome = "ok"
+    if run.timed_out:
+        outcome = "timeout"
+    elif session.is_error:
+        outcome = "agent_error"
+    elif not session.has_result or not result_text.strip():
+        outcome = "no_result"
+    elif extract_json_object(result_text) is None:
+        outcome = "parse_error"
+    attempts.append(
+        _attempt_meta(run=run, phase="deep_dive", kind="deep_dive", outcome=outcome)
+    )
+    if outcome != "ok":
+        result["skip_reason"] = f"深读代理调用失败（{outcome}）"
+        return result
+    payload = extract_json_object(result_text)
+    try:
+        archive, new_plan, skip_reason = validate_deep_dive_output(
+            payload,
+            previous_plan=previous_plan,
+            publish_date=publish_date,
+            evidence_urls=evidence,
+        )
+    except DeepDiveError as exc:
+        result["skip_reason"] = f"深读校验失败: {exc}"
+        return result
+    plan_changed = plan_content_changed(previous_plan, new_plan)
+    result["plan"] = new_plan
+    result["plan_changed"] = plan_changed
+    if archive is None:
+        result["skip_reason"] = skip_reason
+        return result
+    result["status"] = "published"
+    result["archive"] = archive
+    result["units"] = archive["units"]
+    return result
+
+
 def _cleanup_on_leak(out_dir: Path, raw_dir: Path, repo_root: Path) -> None:
     """Remove generated raw/output dirs after a leak, never repo root/ancestors."""
     protected = {repo_root.resolve(), Path.cwd().resolve()}
@@ -387,8 +599,12 @@ def generate_report(
         cfg: UpdateConfig = load_update_config(config_path)
     except Exception as exc:
         raise GenerationError(f"配置错误: {exc}") from None
-    if context["deep_dive"] or cfg.deep_dive:
-        raise GenerationError("长篇解读（experimental.deep_dive）尚未在本次构建中启用")
+    # The repo config is the only enable switch.  A stale plan payload (from a
+    # run started before the config changed, or a manually supplied plan file)
+    # must not trigger the second model call.
+    deep_dive_enabled = bool(cfg.deep_dive)
+    if deep_dive_enabled and report_type != "weekly":
+        raise GenerationError("长篇解读（experimental.deep_dive）仅支持周报")
     api_key = env.get("ANTHROPIC_AUTH_TOKEN", "").strip()
     if not api_key:
         raise GenerationError("未提供 ANTHROPIC_AUTH_TOKEN")
@@ -734,12 +950,93 @@ def generate_report(
         judgment_failed=judgment_failed,
         section_errors=section_errors,
     )
-    markdown = _render_main(stored)
-    final_units = count_units(markdown)
+    main_markdown = _render_main(stored)
+    final_units = count_units(main_markdown)
     if final_units > UNIT_LIMIT:
         raise GenerationError(
             f"最终渲染正文 {final_units} units 超过 {UNIT_LIMIT} units 上限，不发布"
         )
+    markdown = main_markdown
+    deep_dive_units: int | None = None
+    deep_usage: Mapping[str, Any] = {}
+    deep_attempted = False
+    deep_plan_sha: str | None = None
+    deep_dive_audit: dict[str, Any] = {"enabled": False, "status": "disabled"}
+    if deep_dive_enabled:
+        try:
+            deep_result = _run_deep_dive(
+                context=context,
+                cfg=cfg,
+                repo_root=resolved_repo,
+                raw_dir=raw_dir,
+                image_name=image_name,
+                api_key=api_key,
+                model=model,
+                main_usage=usage_snapshot,
+                runs=runs,
+                attempts=attempts,
+                evidence=evidence,
+            )
+        except Exception as exc:  # experimental feature must not block main
+            deep_result = {
+                "status": "skipped",
+                "skip_reason": f"长篇解读运行时错误（{type(exc).__name__}）",
+                "archive": None,
+                "plan": None,
+                "plan_changed": False,
+                "units": None,
+                "usage": {},
+                "prompt_sha256": None,
+                "remaining_before": None,
+            }
+        raw_deep_usage = deep_result.get("usage")
+        deep_usage = raw_deep_usage if isinstance(raw_deep_usage, Mapping) else {}
+        deep_attempted = bool(deep_result.get("usage_attempted"))
+        plan = deep_result.get("plan")
+        archive = deep_result.get("archive")
+        units_candidate = deep_result.get("units")
+        published = (
+            deep_result.get("status") == "published"
+            and isinstance(archive, Mapping)
+            and isinstance(units_candidate, int)
+            and DEEP_DIVE_MIN_UNITS <= units_candidate <= DEEP_DIVE_MAX_UNITS
+        )
+        plan_written = False
+        if isinstance(plan, Mapping) and (
+            deep_result.get("plan_changed") or published
+        ):
+            plan_text = (
+                json.dumps(plan, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+            )
+            (out_dir / "deep-dive-plan.json").write_text(plan_text, encoding="utf-8")
+            deep_plan_sha = _sha256_text(plan_text)
+            plan_written = True
+        if published and isinstance(archive, Mapping):
+            stored["deep_dive"] = dict(archive)
+            markdown = render_report(stored)
+            deep_dive_units = int(units_candidate)
+        else:
+            reason = deep_result.get("skip_reason")
+            if not isinstance(reason, str) or not reason.strip():
+                reason = "长篇解读未生成"
+            stored["deep_dive"] = {"status": "skipped", "reason": reason}
+        archive_map = archive if isinstance(archive, Mapping) else {}
+        deep_dive_audit = {
+            "enabled": True,
+            "status": "published" if published else "skipped",
+            "skip_reason": (
+                None if published else (deep_result.get("skip_reason") or "长篇解读未生成")
+            ),
+            "topic_id": archive_map.get("topic_id") if published else None,
+            "segment": archive_map.get("segment") if published else None,
+            "total_segments": archive_map.get("total_segments") if published else None,
+            "units": deep_dive_units,
+            "plan_changed": plan_written,
+            "plan_sha256": deep_plan_sha,
+            "prompt_sha256": deep_result.get("prompt_sha256"),
+            "remaining_before": deep_result.get("remaining_before"),
+            "usage_attempted": deep_attempted,
+        }
 
     failed_sections = tuple(
         name
@@ -751,14 +1048,30 @@ def generate_report(
     tool_entries_text = "".join(
         json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n" for item in tool_entries
     )
+    main_total, main_requests = _main_usage_totals(usage_snapshot, runs)
+    if deep_attempted:
+        deep_total = _nonneg_int(deep_usage.get("total_tokens"))
+        deep_requests = _nonneg_int(deep_usage.get("requests"))
+    else:
+        deep_total, deep_requests = 0, 0
+    total_tokens = (
+        main_total + deep_total
+        if main_total is not None and deep_total is not None
+        else None
+    )
+    requests = (
+        main_requests + deep_requests
+        if main_requests is not None and deep_requests is not None
+        else None
+    )
     token_usage = {
         "max_tokens": cfg.max_tokens,
-        "total_tokens": (
-            int(usage_snapshot["total_tokens"]) if "total_tokens" in usage_snapshot else None
-        ),
-        "requests": int(usage_snapshot["requests"]) if "requests" in usage_snapshot else None,
+        "total_tokens": total_tokens,
+        "requests": requests,
         "exhausted": (
-            bool(usage_snapshot["exhausted"]) if "exhausted" in usage_snapshot else None
+            (total_tokens is not None and total_tokens >= cfg.max_tokens)
+            or bool(usage_snapshot.get("exhausted"))
+            or bool(deep_usage.get("exhausted"))
         ),
     }
     report_json_text = json.dumps(stored, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
@@ -788,6 +1101,7 @@ def generate_report(
         "repair_prompt_sha256": repair_prompt_hash,
         "previous_reports": [date_text for date_text, _ in previous],
         "attempts": attempts,
+        "deep_dive": deep_dive_audit,
         "repair": {
             "attempted": repair_attempted,
             "skipped_reason": repair_skipped_reason,
@@ -804,6 +1118,10 @@ def generate_report(
             "limit": UNIT_LIMIT,
             "initial_projected_units": initial_units,
             "final_units": final_units,
+            "deep_dive_min_units": DEEP_DIVE_MIN_UNITS,
+            "deep_dive_max_units": DEEP_DIVE_MAX_UNITS,
+            "deep_dive_units": deep_dive_units,
+            "total_units": final_units + (deep_dive_units or 0),
         },
         "token_usage": token_usage,
         "evidence_urls_count": len(evidence),

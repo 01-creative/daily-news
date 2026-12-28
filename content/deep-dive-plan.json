@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "seeds": [
+    "cairn",
+    "artex",
+    "REA",
+    "artexPOT"
+  ],
+  "updated_at": "2026-12-28",
+  "topics": [],
+  "candidates": [],
+  "history": []
+}

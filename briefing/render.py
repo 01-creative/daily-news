@@ -15,7 +15,7 @@ payload::
       },
       "summary": "...",   # daily optional
       "extended": true,   # daily optional
-      "deep_dive": null,  # reserved; ignored by this renderer
+      "deep_dive": null | {"status": "published", ...} | {"status": "skipped", ...},
     }
 
 Rendering is pure: no network, no model, no mutation of the input.  Text fields
@@ -29,15 +29,19 @@ validated.  Visibility rules:
 * ``follow_up_reason`` is rendered as ``跟进：<reason>`` when ``follow_up`` is
   true and the reason is non-blank.
 * a paper with ``first_published == "unknown"`` renders ``时间未确认``.
-* ``sources[].title``, weekly ``tags``, ``deep_dive`` and ``follow_up`` without
-  a usable reason are not expanded.
+* ``sources[].title``, weekly ``tags`` and ``follow_up`` without a usable
+  reason are not expanded.
+* a ``deep_dive`` mapping is appended after the main report body (including
+  the weekly judgment) and before the footer only when its ``status`` is
+  ``"published"``; any other status or ``None`` leaves the main report
+  byte-identical.
 
 List sections whose status is not ``"ok"`` (``failed`` or ``skipped``) keep
 their heading and show ``FAILED_SECTION_NOTE``; a weekly ``judgment`` that is
 missing or not ``"ok"`` is omitted entirely.
 
 Invalid archived state (unknown report type, missing header data, malformed
-sections) raises ``ValueError``.
+sections, malformed published ``deep_dive``) raises ``ValueError``.
 """
 
 from __future__ import annotations
@@ -76,6 +80,7 @@ SUMMARY_PREFIX = "📌 本窗口主线："
 FAILED_SECTION_NOTE = "（本期未通过校验，暂缺）"
 
 JUDGMENT_HEADING = "本周判断"
+DEEP_DIVE_HEADING = "长篇解读"
 
 WEEKLY_SECTIONS: tuple[tuple[str, str], ...] = (
     ("vulnerabilities", "一、重大漏洞"),
@@ -275,6 +280,92 @@ def _judgment_block(section: object) -> list[str] | None:
     return [_heading(JUDGMENT_HEADING), "", text]
 
 
+def _deep_dive_text(deep_dive: Mapping[str, Any], key: str) -> str:
+    value = deep_dive.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"deep_dive.{key} 必须是非空字符串")
+    return value.strip()
+
+
+def _deep_dive_segment(deep_dive: Mapping[str, Any]) -> tuple[int, int]:
+    segment = deep_dive.get("segment")
+    total_segments = deep_dive.get("total_segments")
+    if (
+        isinstance(segment, bool)
+        or not isinstance(segment, int)
+        or isinstance(total_segments, bool)
+        or not isinstance(total_segments, int)
+        or segment < 1
+        or total_segments < 1
+        or segment > total_segments
+    ):
+        raise ValueError(
+            "deep_dive 的 segment/total_segments 必须是 1 ≤ segment ≤ total_segments 的整数"
+        )
+    return segment, total_segments
+
+
+def _deep_dive_sources(deep_dive: Mapping[str, Any]) -> list[str]:
+    raw_sources = deep_dive.get("sources")
+    if not isinstance(raw_sources, list) or not raw_sources:
+        raise ValueError("deep_dive.sources 必须是非空数组")
+    urls: list[str] = []
+    for source in raw_sources:
+        if not isinstance(source, Mapping):
+            raise ValueError("deep_dive.sources 的条目必须是对象")
+        url = source.get("url")
+        if not isinstance(url, str) or not url.strip():
+            raise ValueError("deep_dive.sources[].url 必须是非空字符串")
+        urls.append(url.strip())
+    return urls
+
+
+def render_deep_dive(deep_dive: Mapping[str, Any]) -> str:
+    """Render an archived published deep-dive segment as a Markdown block.
+
+    Returns the block ending in a single ``\\n`` (no footer).  Text fields are
+    stripped of surrounding whitespace and otherwise emitted verbatim.  Raises
+    ``ValueError`` unless ``status`` is ``"published"`` and the rendered fields
+    are well formed.
+    """
+    if not isinstance(deep_dive, Mapping):
+        raise ValueError("render_deep_dive 需要对象（Mapping）")
+    if deep_dive.get("status") != "published":
+        raise ValueError("render_deep_dive 仅渲染 status='published' 的长篇解读")
+    segment, total_segments = _deep_dive_segment(deep_dive)
+    topic_title = _deep_dive_text(deep_dive, "topic_title")
+    title = _deep_dive_text(deep_dive, "title")
+    background = _deep_dive_text(deep_dive, "background")
+    analysis = _deep_dive_text(deep_dive, "analysis")
+    impact = _deep_dive_text(deep_dive, "impact")
+    outlook = _deep_dive_text(deep_dive, "outlook")
+    urls = _deep_dive_sources(deep_dive)
+    lines = [
+        _heading(DEEP_DIVE_HEADING),
+        "",
+        f"【连载 {segment}/{total_segments}】{topic_title}",
+        f"标题：{title}",
+        "",
+        f"背景/时间线：{background}",
+        "",
+        f"技术/事件拆解：{analysis}",
+        "",
+        f"影响/争议/未知：{impact}",
+        "",
+        f"下一步观察：{outlook}",
+        "",
+    ]
+    lines.extend(f"→ {url}" for url in urls)
+    return "\n".join(lines) + "\n"
+
+
+def _deep_dive_block(value: object) -> list[str] | None:
+    """Deep-dive block lines for a published segment; ``None`` when not published."""
+    if not isinstance(value, Mapping) or value.get("status") != "published":
+        return None
+    return render_deep_dive(value).splitlines()
+
+
 def _assemble(blocks: Sequence[list[str]]) -> str:
     lines: list[str] = []
     for block in blocks:
@@ -300,6 +391,9 @@ def _render_weekly(report: Mapping[str, Any], sections: Mapping[str, Any]) -> st
     judgment = _judgment_block(sections.get("judgment"))
     if judgment is not None:
         blocks.append(judgment)
+    deep_dive = _deep_dive_block(report.get("deep_dive"))
+    if deep_dive is not None:
+        blocks.append(deep_dive)
     return _assemble(blocks)
 
 

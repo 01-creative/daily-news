@@ -8,7 +8,7 @@ timezone = "Asia/Shanghai"
 enabled = true
 
 [experimental]
-deep_dive = false            # 长篇解读，默认关闭
+deep_dive = false            # 长篇解读（仅周报，实验），默认关闭
 
 [limits]
 max_tokens = 3000000         # 每期总量熔断线（输入+输出+工具内容）
