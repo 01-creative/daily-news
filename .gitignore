@@ -6,6 +6,7 @@ node_modules/
 .pytest_cache/
 .ruff_cache/
 .tmp/
+.tools/
 
 # Secrets / Environment
 .env
