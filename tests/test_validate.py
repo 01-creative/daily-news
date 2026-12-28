@@ -1504,6 +1504,34 @@ def test_missing_preconditions_fails_via_schema() -> None:
 
 
 @pytest.mark.parametrize(
+    ("section_name", "builder", "field", "value"),
+    [
+        ("vulnerabilities", vuln_item, "what", "是什么：根因与触发条件"),
+        ("vulnerabilities", vuln_item, "context", "为什么重要：这是组件背景"),
+        ("vulnerabilities", vuln_item, "preconditions", "背景句。\n状态：在野利用"),
+        ("vulnerabilities", vuln_item, "follow_up_reason", "跟进：新增在野利用"),
+        ("papers", paper_item, "contribution", "贡献：提出新方法"),
+        ("papers", paper_item, "boundary", "边界：样本有限"),
+        ("incidents", incident_item, "what", "发生了什么：攻击者入侵"),
+    ],
+)
+def test_prose_fields_reject_form_label_prefixes(
+    section_name: str, builder: Any, field: str, value: str
+) -> None:
+    overrides: dict[str, Any] = {field: value}
+    if field == "follow_up_reason":
+        overrides["follow_up"] = True
+    item = builder(**overrides)
+    report = weekly_report(**{section_name: section([item])})
+    result = _validate(report)
+    _assert_section_fails(
+        result,
+        section_name,
+        f"{section_name}[0].{field}: 正文不得以字段标签开头",
+    )
+
+
+@pytest.mark.parametrize(
     ("section_name", "builder", "field", "limit"),
     [
         ("vulnerabilities", vuln_item, "title", 200),
