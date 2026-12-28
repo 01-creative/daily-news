@@ -9,7 +9,7 @@
 1. **plan**：读取 `config/update.toml`，算出最近一期（或手动指定的 `publish_date`），判断应不应当生成；读取 `automation-state` 分支里的失败记录；检查本次运行所需 secrets 是否存在（只传存在性布尔值，不传值）；输出 `action=generate|skip`。
 2. **generate**：在隔离的 Docker 沙箱里运行 Claude Code，只给 `WebSearch`/`WebFetch`/`Bash` 三个工具。模型输出分栏 JSON；程序做校验，必要时打回一次；把最终 Markdown、归档 JSON、脱敏审计写到产物目录。**这个 job 拿不到发布 PAT / 飞书 webhook。**
 3. **publish**：在到点后等待（提前模式），用发布 PAT 把产物提交到 `main`，再推飞书；失败时记录到 `automation-state`。**这个 job 不拿模型 key。**
-4. **finalize**：仅当 generate/publish 未成功时运行，作为失败标记兜底（例如 publish job 的 checkout / pip / artifact 下载失败）。它先查 `main` 上是否已有同名报告；已归档（例如提交成功但飞书失败）则不写失败标记。
+4. **finalize**：仅当 generate/publish 未成功时运行，作为失败标记兜底（例如 publish job 的 checkout / pip / artifact 下载失败）。它先查 `main` 上是否已有同名报告；已归档（例如提交成功但飞书失败）则不写失败标记。finalize 是 best-effort：如果它自己的 setup/pip 也失败，仍可能留不下标记（见第 4 节）。
 
 生成失败时，publish job 仍会运行（`if: always()`）并写入失败标记；finalize 再兜底一次，下一轮心跳不会重复烧 token。报告直推 `main` 不是 PR；开发维护仍走分支 + PR。**真实发布只能从 `main` 触发**（plan 会拒绝分支上的非 dry-run 运行，publish job 也有 `github.ref == refs/heads/main` 门禁）。
 
@@ -46,7 +46,7 @@ max_tokens = 3000000         # 每期 token 熔断线（输入+输出+工具内�
 
 ## 3. 手动触发与干跑
 
-在 Actions 页面选择 **Briefing automation** → Run workflow，或调用 workflow_dispatch API。GitHub 只从默认分支索引 `workflow_dispatch`，所以正式手动入口在 `main`；PR 分支上的验证用临时 push-triggered smoke 工作流或 CI 镜像冒烟（不发布）：
+在 Actions 页面选择 **Briefing automation** → Run workflow，或调用 workflow_dispatch API。workflow 文件需先在默认分支存在；正式手动入口在 `main`，真实运行也只能从 `main` 触发（plan 会拒绝分支上的非 dry-run 运行）。PR 分支上的生成验证在本次 PR 中通过临时 push-triggered smoke 完成，该工作流已在合并前移除；CI 只做镜像构建/冒烟。
 
 - `dry_run=true`：完整生成/校验/渲染并上传产物，**不提交 main、不推飞书、不写失败状态**。可配合已有报告；会重新生成。
 - `force=true`：真实运行时忽略已有报告/失败标记，重新生成并发布。
@@ -73,6 +73,7 @@ dry_run=true, force=true, publish_date=2026-12-26
 - 生成失败：publish job 写入 `stage=generate` 失败记录，finalize 兜底；日报/周报不会自动重试。
 - 发布前校验/提交失败：publish job 记录 `stage=publish` 失败记录；同样需 `force=true` 重跑。
 - **publish job 在进入发布步骤前失败**（checkout / setup / pip / artifact 下载）：finalize 会查 `main` 无报告后写入 `stage=publish` 失败记录（使用 PAT）。
+- **finalize 自身的边界**：finalize 需要 checkout、setup-python 与 pip；若这些基础设施步骤本身失败，它也无法写标记。`_report_exists_on_main` 遇到非 404 的 API/网络错误时返回未知并按“未归档”写入标记（宁可多重试保护）；若报告已提交但飞书失败且此时 API 抽风，会留下一条 stale 失败记录——下一轮 plan 先检查报告是否存在，因此不会重复生成。finalize 写入的是通用原因，可能覆盖 publish 步骤先前记录的更具体原因，只影响观测。
 - **飞书推送失败（单条消息总共尝试 3 次，即最多 2 次重试）**：报告已经提交到 `main`（归档成功），不会自动重试飞书；finalize 看到报告已在 `main` 后会跳过失败标记；publish job 会失败，需人工重发。多片消息若中途失败，已发送的片不会撤回，后续片不再发送；重发可能导致前几片重复。这是当前版本的已知边界。
 - **preflight**：缺少所需 secret 时 plan 阶段直接失败（generation 不启动、不烧 token，也不写失败记录）。凭据存在但无效/过期不在此检查内；若随后发布失败且 PAT 也无效，失败标记无法写入，需要人工介入。
 - **失败位置查看**：Actions run 日志 + `briefing-raw` artifact（90 天，原始事件流/输入）；注意生成失败且检测到密钥形态时会先清理 raw/out 再失败。
@@ -115,7 +116,7 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-端到端验证在 GitHub Actions：合并后从 `main` 跑 `workflow_dispatch` 的 `dry_run=true`（建议 `publish_date` 选近期、`force=true`），检查 `briefing-output`/`briefing-raw` 与 run 日志；确认后再真实运行。PR 期间可用临时 push-triggered smoke 工作流执行同一套 plan+generate（不发布），CI 则构建 runtime 镜像并做 `--version`/import 冒烟；CI 不调用真实模型。
+端到端验证在 GitHub Actions：本次 PR 已用临时 push-triggered smoke 工作流在分支上完成真实 plan+generate 干跑（不发布；工作流已移除，记录见 PR）。合并后再从 `main` 跑 `workflow_dispatch` 的 `dry_run=true`（建议 `publish_date` 选近期、`force=true`），检查 `briefing-output`/`briefing-raw` 与 run 日志；真实 publish/Feishu 路径在正式运行中验证。CI 构建 runtime 镜像并做 `--version`/import 冒烟，不调用真实模型。
 
 ## 9. 当前限制
 
@@ -127,3 +128,4 @@ python -m venv .venv
 - `Bash` 是允许的工具，因此 Bash 命令/输出中的 URL 也计入证据（WebFetch 失败时的回退）；证据链只能证明“该 URL 出现在工具结果中”，不能证明模型没有伪造命令输出。
 - agent 容器可访问公网，私网域名解析（如 `127.0.0.1.nip.io`）、HTML 实体混淆、正文内嵌 URL 不在静态校验内；提示注入无法完全消除（但 agent 无仓库写权限与密钥）。
 - 生成/发布前的密钥扫描会命中常见密钥形态；若报告正文或网页原文出现类似 token/私钥的真实字符串，生成或发布可能被安全中止，需要人工检查后重跑。
+- 生成时 stderr 可能出现 `[claude-code:unrecognized_model] {"model":"deepseek-v4-flash",...}` 警告；实测 61 turns 正常完成，属于 CLI 对自定义模型名的提示，不阻塞。生成用量接近 3M（本次干跑 2.386M、无打回）；若触发打回，预算可能不足，届时按约定的熔断线记录并评估，不擅自放大。

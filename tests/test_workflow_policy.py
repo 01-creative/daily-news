@@ -91,10 +91,22 @@ def test_briefing_finalizer_covers_setup_failures() -> None:
     assert "dry_run != 'true'" in condition
     assert "needs.generate.result != 'success'" in condition
     assert "needs.publish.result != 'success'" in condition
-    assert not any(
-        str(step.get("uses", "")).startswith("actions/checkout@")
-        for step in finalize["steps"]
+    finalize_steps = finalize["steps"]
+    finalize_checkout = [
+        step
+        for step in finalize_steps
+        if str(step.get("uses", "")).startswith("actions/checkout@")
+    ]
+    assert len(finalize_checkout) == 1
+    assert finalize_checkout[0]["with"]["persist-credentials"] is False
+    assert "token" not in finalize_checkout[0]["with"]
+    finalize_checkout_index = finalize_steps.index(finalize_checkout[0])
+    finalize_install_index = next(
+        i
+        for i, step in enumerate(finalize_steps)
+        if step.get("name") == "Install runtime dependencies"
     )
+    assert finalize_checkout_index < finalize_install_index
     step = next(s for s in finalize["steps"] if "mark-failed" in str(s.get("run", "")))
     assert "BRIEFING_PUSH_TOKEN" in step["env"]
     assert "PLAN_JSON" in step["env"]
@@ -143,23 +155,25 @@ def test_briefing_secret_boundaries() -> None:
         assert checkouts[0]["with"]["persist-credentials"] is False
         assert "token" not in checkouts[0]["with"]
 
-    publish_checkout = [
+    publish_checkouts = [
         step
         for step in jobs["publish"]["steps"]
         if str(step.get("uses", "")).startswith("actions/checkout@")
     ]
-    assert len(publish_checkout) == 1
-    assert publish_checkout[0]["with"]["token"] == "${{ secrets.BRIEFING_PUSH_TOKEN }}"
-    assert publish_checkout[0]["with"]["ref"] == "main"
-    assert publish_checkout[0]["with"]["fetch-depth"] == 0
+    assert len(publish_checkouts) == 2
+    early_checkout, push_checkout = publish_checkouts
+    assert early_checkout["with"]["persist-credentials"] is False
+    assert "token" not in early_checkout["with"]
+    assert early_checkout["with"]["ref"] == "main"
+    assert push_checkout["with"]["token"] == "${{ secrets.BRIEFING_PUSH_TOKEN }}"
+    assert push_checkout["with"]["ref"] == "main"
+    assert push_checkout["with"]["fetch-depth"] == 0
     # The PAT checkout must come after pip/artifact steps so install-time code
-    # cannot read the token from .git/config.
+    # cannot read the token from .git/config.  A read-only checkout must come
+    # first so requirements.txt/briefing exist on a fresh runner.
     publish_steps = jobs["publish"]["steps"]
-    checkout_index = next(
-        i
-        for i, step in enumerate(publish_steps)
-        if str(step.get("uses", "")).startswith("actions/checkout@")
-    )
+    early_index = publish_steps.index(early_checkout)
+    push_index = publish_steps.index(push_checkout)
     install_index = next(
         i
         for i, step in enumerate(publish_steps)
@@ -170,8 +184,9 @@ def test_briefing_secret_boundaries() -> None:
         for i, step in enumerate(publish_steps)
         if str(step.get("uses", "")).startswith("actions/download-artifact@")
     )
-    assert install_index < checkout_index
-    assert download_index < checkout_index
+    assert early_index < install_index
+    assert install_index < push_index
+    assert download_index < push_index
 
     # Finalizer gets only the push PAT (to write the state branch), never the
     # model key or the Feishu webhook.
