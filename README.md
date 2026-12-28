@@ -11,14 +11,15 @@
 - 通过校验后由受信发布步骤直接提交 `main`（仅报告/JSON/审计路径），推送飞书；失败会记录到 `automation-state` 并跳过后续自动重试，可用手动 `force` 重跑。
 - 原始 agent 事件流保留 90 天 artifact；提交内保存脱敏审计、最终 JSON 与失败原因。
 
-长篇解读（`experimental.deep_dive`）当前仍为实验性预留：默认 `false`；设为 `true` 时生成阶段会明确报未启用，待后续接入。
+**长篇解读（实验，默认关闭）**：`experimental.deep_dive=true` 时，周报在主报告通过校验后，用**剩余 3M 预算**再跑一次独立代理，每周最多 0–1 段、每段 1000–3000 units；AI 维护 `content/deep-dive-plan.json`（初始种子 `cairn`、`artex`、`REA`、`artexPOT`），计划随报告提交。主报告优先；预算不足、计划/正文校验失败或代理失败只会跳过长篇解读并在 JSON/审计里记录原因，不阻塞主报告。该功能默认关闭，开启后先 `dry_run` 干跑再观察效果。
 默认配置见 [`config/update.toml`](config/update.toml)。运行、手动触发、失败处理、安全边界与审计说明见 [`docs/operations.md`](docs/operations.md)。
 
 ## 目录
 
 - `ctf-training/周报/`、`ctf-training/日报/`：报告与 JSON 归档（`json/`）
 - `audit/`：每期脱敏审计（工具调用摘要、运行记录）
-- `briefing/`：配置/调度、schema/校验/渲染、提示词、沙箱/relay、发布与 CLI
+- `content/deep-dive-plan.json`：长篇解读的连载计划（种子、活跃主题、候选、历史）
+- `briefing/`：配置/调度、schema/校验/渲染、长篇解读、提示词、沙箱/relay、发布与 CLI
 - `briefing/sandbox/Dockerfile`、`package.json`/`package-lock.json`：agent/relay 镜像与固定 Claude Code 版本
 - `config/update.toml`：报告类型、星期/时间、提前运行、token 上限与长篇解读开关
 - `.github/workflows/`：CI、心跳生成/发布、快照/报告 tag

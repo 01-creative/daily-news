@@ -245,6 +245,16 @@ def load_update_config(path: str | Path = DEFAULT_CONFIG_PATH) -> UpdateConfig:
         # 日报按天触发，weekday 无意义；即使残留旧值（甚至拼错）也忽略。
         weekday = None
 
+    deep_dive = _parse_bool(
+        _required(experimental, "experimental", "deep_dive", config_path),
+        "experimental.deep_dive",
+        config_path,
+    )
+    if deep_dive and report_type != "weekly":
+        raise ConfigError(
+            f"{config_path}: experimental.deep_dive=true 仅支持周报（report_type=weekly）"
+        )
+
     return UpdateConfig(
         report_type=report_type,
         weekday=weekday,
@@ -260,11 +270,7 @@ def load_update_config(path: str | Path = DEFAULT_CONFIG_PATH) -> UpdateConfig:
             "update.enabled",
             config_path,
         ),
-        deep_dive=_parse_bool(
-            _required(experimental, "experimental", "deep_dive", config_path),
-            "experimental.deep_dive",
-            config_path,
-        ),
+        deep_dive=deep_dive,
         max_tokens=_parse_max_tokens(
             _required(limits, "limits", "max_tokens", config_path), config_path
         ),

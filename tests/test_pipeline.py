@@ -18,6 +18,7 @@ CONFIG = REPO_ROOT / "config" / "update.toml"
 VULN_URL = "https://advisory.example/cve-2026-1234"
 PAPER_URL = "https://paper.example/abs"
 NEWS_URL = "https://news.example/item"
+DEEP_URL = "https://deep.example/artex"
 WRONG_URL = "https://not-in-evidence.example/x"
 
 PLAN = {
@@ -112,6 +113,44 @@ def _daily_report(
     if extended is not None:
         report["extended"] = extended
     return report
+
+
+def _deep_segment() -> dict:
+    return {
+        "topic_id": "artex",
+        "title": "Artex 的起点与时间线",
+        "segment": 1,
+        "total_segments": 1,
+        "background": "背" * 400,
+        "analysis": "析" * 500,
+        "impact": "影" * 300,
+        "outlook": "望" * 150,
+        "sources": [{"url": DEEP_URL}],
+    }
+
+
+def _deep_payload() -> dict:
+    return {
+        "deep_dive": _deep_segment(),
+        "plan": {
+            "seeds": ["cairn", "artex", "REA", "artexPOT"],
+            "topics": [
+                {
+                    "id": "artex",
+                    "title": "Artex 专题：公开线索连载",
+                    "seed": "artex",
+                    "status": "planned",
+                    "target_segments": 1,
+                    "summary": "第一段梳理公开时间线。",
+                    "covered": [],
+                    "next_plan": "完成后观察更多线索。",
+                    "sources": [DEEP_URL],
+                }
+            ],
+            "candidates": [],
+        },
+        "skip_reason": None,
+    }
 
 
 def _session(report: dict, urls: list[str]) -> AgentSession:
@@ -353,6 +392,184 @@ def test_previous_reports_selects_last_issue_and_three_days(tmp_path: Path) -> N
         ("2026-12-24", "daily 2026-12-24"),
         ("2026-12-25", "daily 2026-12-25"),
     ]
+
+
+def _deep_config(tmp_path: Path) -> Path:
+    path = tmp_path / "deep.toml"
+    path.write_text(
+        CONFIG.read_text(encoding="utf-8").replace(
+            "deep_dive = false", "deep_dive = true"
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_enabled_deep_dive_runs_second_call_and_publishes_segment(
+    tmp_path: Path, fake_sandbox
+) -> None:
+    report = _report()
+    main = _session(report, [VULN_URL, PAPER_URL])
+    deep = _session(_deep_payload(), [DEEP_URL])
+    FakeSandbox.sessions = [main, deep]
+    plan = dict(PLAN)
+    plan["deep_dive"] = True
+    result = pipeline.generate_report(
+        plan=plan,
+        config_path=_deep_config(tmp_path),
+        repo_root=tmp_path / "repo",
+        out_dir=tmp_path / "out",
+        raw_dir=tmp_path / "raw",
+        image="test-image",
+        env={"ANTHROPIC_AUTH_TOKEN": "test-api-key"},
+    )
+    assert result.failed_sections == ()
+    assert FakeSandbox.phases == ["main", "deep_dive"]
+    markdown = (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
+    assert "━━━━ 长篇解读 ━━━━" in markdown
+    assert "【连载 1/1】Artex 专题：公开线索连载" in markdown
+    assert "背景/时间线：" in markdown and "下一步观察：" in markdown
+    stored = json.loads((tmp_path / "out" / "report.json").read_text(encoding="utf-8"))
+    assert stored["deep_dive"]["status"] == "published"
+    assert stored["deep_dive"]["topic_id"] == "artex"
+    assert stored["deep_dive"]["units"] >= pipeline.DEEP_DIVE_MIN_UNITS
+    plan_file = tmp_path / "out" / "deep-dive-plan.json"
+    assert plan_file.exists()
+    saved_plan = json.loads(plan_file.read_text(encoding="utf-8"))
+    assert saved_plan["history"][0]["report_date"] == "2026-12-26"
+    assert saved_plan["topics"][0]["status"] == "completed"
+    audit = json.loads((tmp_path / "out" / "audit" / "run.json").read_text(encoding="utf-8"))
+    assert audit["deep_dive"]["status"] == "published"
+    assert audit["deep_dive"]["plan_changed"] is True
+    assert audit["token_usage"]["total_tokens"] == 200
+    assert audit["lengths"]["deep_dive_units"] == stored["deep_dive"]["units"]
+    assert audit["lengths"]["total_units"] == (
+        audit["lengths"]["final_units"] + audit["lengths"]["deep_dive_units"]
+    )
+    assert [attempt["phase"] for attempt in audit["attempts"]] == ["main", "deep_dive"]
+    # Deep-dive tools are part of the sanitized tool log and evidence set.
+    tool_lines = (
+        (tmp_path / "out" / "audit" / "tool-calls.jsonl").read_text(encoding="utf-8").splitlines()
+    )
+    assert any(json.loads(line)["phase"] == "deep_dive" for line in tool_lines)
+
+
+def test_deep_dive_is_skipped_when_budget_is_insufficient(
+    tmp_path: Path, fake_sandbox
+) -> None:
+    report = _report()
+    FakeSandbox.sessions = [_session(report, [VULN_URL, PAPER_URL])]
+    FakeSandbox.usage_payload = {
+        "max_tokens": 3_000_000,
+        "total_tokens": 3_000_000,
+        "requests": 10,
+        "exhausted": True,
+    }
+    plan = dict(PLAN)
+    plan["deep_dive"] = True
+    result = pipeline.generate_report(
+        plan=plan,
+        config_path=_deep_config(tmp_path),
+        repo_root=tmp_path / "repo",
+        out_dir=tmp_path / "out",
+        raw_dir=tmp_path / "raw",
+        image="test-image",
+        env={"ANTHROPIC_AUTH_TOKEN": "test-api-key"},
+    )
+    assert result.failed_sections == ()
+    assert FakeSandbox.phases == ["main"]
+    assert not (tmp_path / "out" / "deep-dive-plan.json").exists()
+    stored = json.loads((tmp_path / "out" / "report.json").read_text(encoding="utf-8"))
+    assert stored["deep_dive"]["status"] == "skipped"
+    assert "预算不足" in stored["deep_dive"]["reason"]
+    markdown = (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
+    assert "长篇解读" not in markdown
+    audit = json.loads((tmp_path / "out" / "audit" / "run.json").read_text(encoding="utf-8"))
+    assert audit["deep_dive"]["status"] == "skipped"
+    assert audit["lengths"]["deep_dive_units"] is None
+
+
+def test_invalid_deep_dive_output_does_not_block_main_report(
+    tmp_path: Path, fake_sandbox
+) -> None:
+    report = _report()
+    main = _session(report, [VULN_URL, PAPER_URL])
+    bad_payload = _deep_payload()
+    bad_payload["deep_dive"]["segment"] = 2  # expected 1
+    deep = _session(bad_payload, [DEEP_URL])
+    FakeSandbox.sessions = [main, deep]
+    plan = dict(PLAN)
+    plan["deep_dive"] = True
+    result = pipeline.generate_report(
+        plan=plan,
+        config_path=_deep_config(tmp_path),
+        repo_root=tmp_path / "repo",
+        out_dir=tmp_path / "out",
+        raw_dir=tmp_path / "raw",
+        image="test-image",
+        env={"ANTHROPIC_AUTH_TOKEN": "test-api-key"},
+    )
+    assert result.failed_sections == ()
+    stored = json.loads((tmp_path / "out" / "report.json").read_text(encoding="utf-8"))
+    assert stored["deep_dive"]["status"] == "skipped"
+    assert "深读校验失败" in stored["deep_dive"]["reason"]
+    assert "A Test Paper" in (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
+    assert "长篇解读" not in (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
+    assert not (tmp_path / "out" / "deep-dive-plan.json").exists()
+    audit = json.loads((tmp_path / "out" / "audit" / "run.json").read_text(encoding="utf-8"))
+    assert audit["token_usage"]["total_tokens"] == 200
+
+
+def test_deep_dive_skip_with_plan_update_commits_only_the_plan(
+    tmp_path: Path, fake_sandbox
+) -> None:
+    report = _report()
+    main = _session(report, [VULN_URL, PAPER_URL])
+    skip_payload = {
+        "deep_dive": None,
+        "plan": {
+            "seeds": ["cairn", "artex", "REA", "artexPOT"],
+            "topics": [],
+            "candidates": [
+                {
+                    "seed": "cairn",
+                    "title": "Cairn 的公开线索",
+                    "why": "等待一手材料",
+                    "sources": [DEEP_URL],
+                }
+            ],
+        },
+        "skip_reason": "目前只有二手报道，等待一手材料。",
+    }
+    deep = _session(skip_payload, [DEEP_URL])
+    FakeSandbox.sessions = [main, deep]
+    plan = dict(PLAN)
+    plan["deep_dive"] = True
+    result = pipeline.generate_report(
+        plan=plan,
+        config_path=_deep_config(tmp_path),
+        repo_root=tmp_path / "repo",
+        out_dir=tmp_path / "out",
+        raw_dir=tmp_path / "raw",
+        image="test-image",
+        env={"ANTHROPIC_AUTH_TOKEN": "test-api-key"},
+    )
+    assert result.failed_sections == ()
+    stored = json.loads((tmp_path / "out" / "report.json").read_text(encoding="utf-8"))
+    assert stored["deep_dive"] == {
+        "status": "skipped",
+        "reason": "目前只有二手报道，等待一手材料。",
+    }
+    saved_plan = json.loads(
+        (tmp_path / "out" / "deep-dive-plan.json").read_text(encoding="utf-8")
+    )
+    assert saved_plan["history"] == []
+    assert saved_plan["candidates"][0]["title"] == "Cairn 的公开线索"
+    assert "长篇解读" not in (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
+    audit = json.loads((tmp_path / "out" / "audit" / "run.json").read_text(encoding="utf-8"))
+    assert audit["deep_dive"]["status"] == "skipped"
+    assert audit["deep_dive"]["plan_changed"] is True
+    assert audit["deep_dive"]["plan_sha256"] is not None
 
 
 def test_daily_repair_uses_safe_repaired_optional_fields(

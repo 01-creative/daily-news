@@ -17,6 +17,7 @@ from briefing.publish import (
     PublishError,
     artifact_mapping,
     commit_artifact,
+    plan_artifact_mapping,
     run_publish,
     validate_artifact,
     wait_until_publish_time,
@@ -37,6 +38,9 @@ PLAN = {
 # PLAN.publish_at = 2026-12-26T06:00:00+08:00 == 2026-12-25T22:00:00Z
 NOW_BEFORE_PUBLISH = datetime(2026, 12, 25, 21, 0, tzinfo=UTC)
 NOW_AFTER_PUBLISH = datetime(2026, 12, 25, 23, 0, tzinfo=UTC)
+
+PLAN_ARTIFACT_TEXT = '{"schema_version": 1, "topics": []}\n'
+PLAN_REPO_PATH = "content/deep-dive-plan.json"
 
 
 def _env(**overrides: str | None) -> dict[str, str]:
@@ -106,7 +110,9 @@ def _make_repo(tmp_path: Path) -> Path:
     return repo
 
 
-def _make_artifact(tmp_path: Path, *, extra: bool = False) -> Path:
+def _make_artifact(
+    tmp_path: Path, *, extra: bool = False, plan: str | None = None
+) -> Path:
     artifact = tmp_path / "artifact"
     (artifact / "audit").mkdir(parents=True)
     (artifact / "report.md").write_text("标题\n\n正文\n", encoding="utf-8")
@@ -115,6 +121,8 @@ def _make_artifact(tmp_path: Path, *, extra: bool = False) -> Path:
     (artifact / "audit" / "tool-calls.jsonl").write_text("{}\n", encoding="utf-8")
     if extra:
         (artifact / "evil.txt").write_text("no", encoding="utf-8")
+    if plan is not None:
+        (artifact / "deep-dive-plan.json").write_text(plan, encoding="utf-8")
     return artifact
 
 
@@ -144,6 +152,66 @@ def test_validate_artifact_rejects_missing_and_extra_files(tmp_path: Path) -> No
     (artifact / "evil.txt").unlink()
     (artifact / "audit" / "run.json").unlink()
     with pytest.raises(PublishError, match="缺少文件"):
+        validate_artifact(artifact, report_type="weekly", publish_date=REPORT_DATE)
+
+
+def test_plan_artifact_mapping_is_optional_and_weekly_only() -> None:
+    assert plan_artifact_mapping("weekly") == publish.ArtifactMapping(
+        "deep-dive-plan.json", PLAN_REPO_PATH
+    )
+    assert plan_artifact_mapping("daily") is None
+    with pytest.raises(PublishError):
+        plan_artifact_mapping("monthly")
+    # The required mapping stays exactly the four files.
+    assert len(artifact_mapping("weekly", REPORT_DATE)) == 4
+    assert len(artifact_mapping("daily", REPORT_DATE)) == 4
+
+
+def test_weekly_artifact_with_plan_includes_optional_mapping(tmp_path: Path) -> None:
+    artifact = _make_artifact(tmp_path, plan=PLAN_ARTIFACT_TEXT)
+    mapping = validate_artifact(artifact, report_type="weekly", publish_date=REPORT_DATE)
+    assert tuple(mapping[:4]) == artifact_mapping("weekly", REPORT_DATE)
+    assert mapping[4] == publish.ArtifactMapping("deep-dive-plan.json", PLAN_REPO_PATH)
+    assert len(mapping) == 5
+
+
+def test_weekly_artifact_without_plan_returns_only_required_mapping(tmp_path: Path) -> None:
+    artifact = _make_artifact(tmp_path)
+    assert validate_artifact(
+        artifact, report_type="weekly", publish_date=REPORT_DATE
+    ) == artifact_mapping("weekly", REPORT_DATE)
+
+
+def test_daily_artifact_with_plan_is_rejected_as_unknown_extra(tmp_path: Path) -> None:
+    artifact = _make_artifact(tmp_path, plan=PLAN_ARTIFACT_TEXT)
+    with pytest.raises(PublishError, match="未知文件: deep-dive-plan.json"):
+        validate_artifact(artifact, report_type="daily", publish_date=REPORT_DATE)
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["report.md", "report.json", "audit/tool-calls.jsonl", "audit/run.json"],
+)
+def test_optional_plan_does_not_replace_missing_required_files(
+    tmp_path: Path, missing: str
+) -> None:
+    artifact = _make_artifact(tmp_path, plan=PLAN_ARTIFACT_TEXT)
+    (artifact / missing).unlink()
+    with pytest.raises(PublishError, match="缺少文件"):
+        validate_artifact(artifact, report_type="weekly", publish_date=REPORT_DATE)
+
+
+def test_plan_alone_is_rejected_for_weekly(tmp_path: Path) -> None:
+    artifact = tmp_path / "plan-only"
+    artifact.mkdir()
+    (artifact / "deep-dive-plan.json").write_text(PLAN_ARTIFACT_TEXT, encoding="utf-8")
+    with pytest.raises(PublishError, match="缺少文件"):
+        validate_artifact(artifact, report_type="weekly", publish_date=REPORT_DATE)
+
+
+def test_unknown_extra_is_rejected_even_when_plan_is_present(tmp_path: Path) -> None:
+    artifact = _make_artifact(tmp_path, extra=True, plan=PLAN_ARTIFACT_TEXT)
+    with pytest.raises(PublishError, match="未知文件: evil.txt"):
         validate_artifact(artifact, report_type="weekly", publish_date=REPORT_DATE)
 
 
@@ -336,6 +404,72 @@ def test_run_publish_success_commits_sends_and_clears_state(
     assert data["state_cleared"] is True
 
 
+def test_run_publish_weekly_with_plan_commits_required_and_optional_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _make_repo(tmp_path)
+    artifact = _make_artifact(tmp_path, plan=PLAN_ARTIFACT_TEXT)
+    real_git = publish._git
+    real_run = publish.subprocess.run
+
+    def fake_git(repo_root: Path, args, *, timeout: float = 180):
+        if args[:2] == ["fetch", "origin"]:
+            return SimpleNamespace(stdout="", stderr="", returncode=0)
+        if args[:2] == ["checkout", "-B"] and args[2] == "main":
+            return real_git(repo_root, ["checkout", "-B", "main"], timeout=timeout)
+        return real_git(repo_root, args, timeout=timeout)
+
+    def fake_run(cmd, **kwargs):
+        if isinstance(cmd, list) and cmd[:2] == ["git", "-C"] and "push" in cmd:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        return real_run(cmd, **kwargs)
+
+    state_calls: list[tuple[str, str]] = []
+    sent: list[str] = []
+
+    class FakeStateStore:
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+        def clear_failure(self, report_id: str) -> dict[str, object]:
+            state_calls.append(("clear", report_id))
+            return {}
+
+        def record_failure(self, report_id: str, **kwargs: object) -> dict[str, object]:
+            raise AssertionError("record_failure must not be called on success")
+
+    monkeypatch.setattr(publish, "_git", fake_git)
+    monkeypatch.setattr(publish.subprocess, "run", fake_run)
+    monkeypatch.setattr(publish, "StateStore", FakeStateStore)
+    monkeypatch.setattr(
+        publish, "send_feishu_text", lambda webhook, text: sent.append(text) or 1
+    )
+    plan = dict(PLAN)
+    plan["publish_at"] = "2020-01-01T00:00:00+00:00"
+    receipt = tmp_path / "receipt.json"
+
+    result = run_publish(
+        plan=plan,
+        artifact_dir=artifact,
+        repo_root=repo,
+        generate_result="success",
+        receipt_path=receipt,
+        env=_env(),
+    )
+
+    expected_paths = {
+        *(m.repo_rel for m in artifact_mapping("weekly", REPORT_DATE)),
+        PLAN_REPO_PATH,
+    }
+    assert result.commit_sha is not None and len(result.commit_sha) == 40
+    assert set(result.receipt["changed_files"]) == expected_paths
+    assert (repo / PLAN_REPO_PATH).read_text(encoding="utf-8") == PLAN_ARTIFACT_TEXT
+    changed = _git(repo, "show", "--pretty=format:", "--name-only", "HEAD").splitlines()
+    assert sorted(x for x in changed if x) == sorted(expected_paths)
+    assert sent == ["标题\n\n正文\n"]
+    assert state_calls == [("clear", "weekly:2026-12-26")]
+
+
 # ---------------------------------------------------------------------------
 # Review fixes: plan guard, missing webhook marker, validate-before-wait,
 # git timeout/OSError wrapping, dangling symlink
@@ -508,6 +642,38 @@ def test_run_publish_secret_leak_before_waiting_marks_failure_without_value(
     assert "密钥扫描失败" in message
     assert secret not in message
     assert sleeps == [], "密钥泄漏必须在等待发布时间之前失败"
+    assert len(calls) == 1
+    record = calls[0]
+    assert record["stage"] == "publish"
+    assert "密钥扫描失败" in str(record["reason"])
+    assert secret not in json.dumps(calls, ensure_ascii=False)
+
+
+def test_run_publish_scans_optional_plan_file_for_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "push-token-super-secret-123"
+    artifact = _make_artifact(tmp_path, plan=f'{{"token": "{secret}"}}\n')
+    calls = _record_state(monkeypatch)
+    _forbid(monkeypatch, "commit_artifact")
+    _forbid(monkeypatch, "send_feishu_text")
+    sleeps: list[float] = []
+
+    with pytest.raises(PublishError) as excinfo:
+        run_publish(
+            plan=dict(PLAN),
+            artifact_dir=artifact,
+            repo_root=tmp_path / "repo",
+            generate_result="success",
+            env=_env(BRIEFING_PUSH_TOKEN=secret),
+            now_fn=lambda: NOW_BEFORE_PUBLISH,
+            sleep_fn=sleeps.append,
+        )
+
+    message = str(excinfo.value)
+    assert "密钥扫描失败" in message
+    assert secret not in message
+    assert sleeps == [], "可选计划文件中的密钥必须在等待发布时间之前失败"
     assert len(calls) == 1
     record = calls[0]
     assert record["stage"] == "publish"

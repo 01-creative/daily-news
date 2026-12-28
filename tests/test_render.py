@@ -7,8 +7,11 @@ from typing import Any
 import pytest
 
 from briefing.render import (
+    DEEP_DIVE_HEADING,
+    FOOTER_DIVIDER,
     SEVERITY_LABELS,
     STATUS_LABELS,
+    render_deep_dive,
     render_report,
 )
 
@@ -63,6 +66,46 @@ def incident(**overrides: Any) -> dict[str, Any]:
     }
     item.update(overrides)
     return item
+
+
+def deep_dive(**overrides: Any) -> dict[str, Any]:
+    item: dict[str, Any] = {
+        "status": "published",
+        "topic_id": "topic-2026-12-26-01",
+        "topic_title": "示例专题",
+        "title": "示例长篇解读",
+        "segment": 2,
+        "total_segments": 3,
+        "background": "背景与时间线内容。",
+        "analysis": "技术/事件拆解内容。",
+        "impact": "影响与争议内容。",
+        "outlook": "下一步观察内容。",
+        "sources": [
+            {"url": "https://example.com/deep-1", "title": "来源一"},
+            {"url": "https://example.com/deep-2"},
+        ],
+    }
+    item.update(overrides)
+    return item
+
+
+EXPECTED_DEEP_DIVE_BLOCK = (
+    "━━━━ 长篇解读 ━━━━\n"
+    "\n"
+    "【连载 2/3】示例专题\n"
+    "标题：示例长篇解读\n"
+    "\n"
+    "背景/时间线：背景与时间线内容。\n"
+    "\n"
+    "技术/事件拆解：技术/事件拆解内容。\n"
+    "\n"
+    "影响/争议/未知：影响与争议内容。\n"
+    "\n"
+    "下一步观察：下一步观察内容。\n"
+    "\n"
+    "→ https://example.com/deep-1\n"
+    "→ https://example.com/deep-2\n"
+)
 
 
 def archived_weekly(**overrides: Any) -> dict[str, Any]:
@@ -729,6 +772,171 @@ def test_deep_dive_is_reserved_and_ignored() -> None:
     output = render_report(state)
     assert "长篇解读内容" not in output
     assert "deep_dive" not in output
+
+
+# ---------------------------------------------------------------------------
+# Deep dive (experimental weekly long-form segment)
+# ---------------------------------------------------------------------------
+
+
+def test_render_deep_dive_golden_block() -> None:
+    block = render_deep_dive(deep_dive())
+    assert block == EXPECTED_DEEP_DIVE_BLOCK
+    assert block.startswith(f"━━━━ {DEEP_DIVE_HEADING} ━━━━\n\n")
+    assert block.count("━━━━━━━━━━━━━━━━━━━━") == 0
+    assert "deep_dive" not in block
+    assert "topic-2026-12-26-01" not in block  # topic_id is archived, not rendered
+    assert "来源一" not in block  # source titles are not rendered
+    assert "学习点" not in block
+
+
+def test_published_deep_dive_appended_after_judgment_before_footer() -> None:
+    baseline = render_report(archived_weekly(deep_dive=None))
+    output = render_report(archived_weekly(deep_dive=deep_dive()))
+    block = render_deep_dive(deep_dive())
+
+    footer_tail = f"\n\n{FOOTER}\n"
+    assert baseline.endswith(footer_tail)
+    expected = baseline[: -len(footer_tail)] + "\n\n" + block + "\n" + FOOTER + "\n"
+    assert output == expected
+
+    assert (
+        output.index("本周判断。")
+        < output.index(f"━━━━ {DEEP_DIVE_HEADING} ━━━━")
+        < output.index(FOOTER_DIVIDER)
+    )
+    assert output.count(FOOTER_DIVIDER) == 1
+    assert output.count(f"━━━━ {DEEP_DIVE_HEADING} ━━━━") == 1
+    assert output.endswith(f"\n\n{FOOTER}\n")
+    assert "学习点" not in output
+
+
+@pytest.mark.parametrize(
+    "deep_dive_value",
+    [
+        None,
+        {"status": "skipped"},
+        {"status": "skipped", "reason": "本期不生成"},
+        {"status": "failed", "reason": "生成失败"},
+        "not-a-mapping",
+        ["not", "a", "mapping"],
+    ],
+    ids=["none", "skipped", "skipped-reason", "failed", "string", "list"],
+)
+def test_non_published_deep_dive_leaves_report_byte_identical(
+    deep_dive_value: object,
+) -> None:
+    for factory in (archived_weekly, archived_daily):
+        baseline = render_report(factory(deep_dive=None))
+        output = render_report(factory(deep_dive=deep_dive_value))
+        assert output == baseline
+        assert DEEP_DIVE_HEADING not in output
+        assert "本期不生成" not in output
+        assert "生成失败" not in output
+
+
+@pytest.mark.parametrize(
+    ("segment", "total_segments"),
+    [(1, 1), (1, 3), (3, 3), (10, 12)],
+)
+def test_published_deep_dive_segment_numbering(
+    segment: int, total_segments: int
+) -> None:
+    state = archived_weekly(
+        deep_dive=deep_dive(segment=segment, total_segments=total_segments)
+    )
+    output = render_report(state)
+    assert f"【连载 {segment}/{total_segments}】示例专题\n" in output
+    assert output.count("【连载 ") == 1
+
+
+def test_deep_dive_multiple_sources_render_one_per_line_without_titles() -> None:
+    block = render_deep_dive(
+        deep_dive(
+            sources=[
+                {"url": " https://example.com/deep-1 ", "title": "不应渲染的来源标题"},
+                {"url": "https://example.com/deep-2"},
+                {"url": "https://example.com/deep-3"},
+            ]
+        )
+    )
+    assert block.endswith(
+        "下一步观察：下一步观察内容。\n"
+        "\n"
+        "→ https://example.com/deep-1\n"
+        "→ https://example.com/deep-2\n"
+        "→ https://example.com/deep-3\n"
+    )
+    assert block.count("→ ") == 3
+    assert "不应渲染的来源标题" not in block
+    assert "来源一" not in block
+
+
+def test_deep_dive_text_is_stripped_and_otherwise_verbatim() -> None:
+    raw = "保留 *星号*、_下划线_、`反引号`、[链接](https://example.com) 与 <tag> 原样。"
+    block = render_deep_dive(
+        deep_dive(
+            topic_title=" 专题 *原样* ",
+            title=" 标题 *原样* ",
+            background=f"  {raw}\n\n第二段。  ",
+        )
+    )
+    assert "【连载 2/3】专题 *原样*\n" in block
+    assert "标题：标题 *原样*\n" in block
+    # Only surrounding whitespace is stripped; internal blank lines and Markdown stay intact.
+    assert f"背景/时间线：{raw}\n\n第二段。\n" in block
+    assert "\\*" not in block
+    assert "&lt;" not in block
+    assert " 标题" not in block
+
+
+def test_render_deep_dive_rejects_non_published_or_non_mapping() -> None:
+    for value in (
+        None,
+        [],
+        "published",
+        {},
+        {"status": "skipped"},
+        {"status": "failed"},
+    ):
+        with pytest.raises(ValueError, match="render_deep_dive"):
+            render_deep_dive(value)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"segment": 0}, "segment"),
+        ({"segment": 4}, "segment"),
+        ({"total_segments": 0}, "segment"),
+        ({"segment": 4, "total_segments": 3}, "segment"),
+        ({"segment": True}, "segment"),
+        ({"segment": "2"}, "segment"),
+        ({"total_segments": None}, "segment"),
+        ({"topic_title": "  "}, "topic_title"),
+        ({"title": 123}, "title"),
+        ({"background": " \n "}, "background"),
+        ({"analysis": None}, "analysis"),
+        ({"impact": ""}, "impact"),
+        ({"outlook": " "}, "outlook"),
+        ({"sources": []}, "sources"),
+        ({"sources": "https://example.com"}, "sources"),
+        ({"sources": ["https://example.com"]}, "sources"),
+        ({"sources": [{"url": "  "}]}, "sources"),
+        ({"sources": [{"title": "没有 url"}]}, "sources"),
+    ],
+)
+def test_render_deep_dive_rejects_malformed_published_segment(
+    overrides: dict[str, Any], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        render_deep_dive(deep_dive(**overrides))
+
+
+def test_render_report_propagates_malformed_published_deep_dive_error() -> None:
+    state = archived_weekly(deep_dive=deep_dive(sources=[]))
+    with pytest.raises(ValueError, match="deep_dive.sources"):
+        render_report(state)
 
 
 # ---------------------------------------------------------------------------

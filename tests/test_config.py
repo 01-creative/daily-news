@@ -74,7 +74,7 @@ timezone = "UTC"
 enabled = false
 
 [experimental]
-deep_dive = true
+deep_dive = false
 
 [limits]
 max_tokens = 500
@@ -87,9 +87,17 @@ max_tokens = 500
         run_ahead_hours=4,
         timezone="UTC",
         enabled=False,
-        deep_dive=True,
+        deep_dive=False,
         max_tokens=500,
     )
+
+
+def test_daily_report_rejects_experimental_deep_dive(tmp_path: Path) -> None:
+    content = BASE.replace('report_type = "weekly"', 'report_type = "daily"').replace(
+        "deep_dive = false", "deep_dive = true"
+    ).replace('weekday = "saturday"\n', "")
+    message = load_error(tmp_path, content)
+    assert "deep_dive" in message and "仅支持周报" in message
 
 
 @pytest.mark.parametrize(
