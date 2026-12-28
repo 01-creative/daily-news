@@ -835,6 +835,14 @@ def test_non_published_deep_dive_leaves_report_byte_identical(
         assert "生成失败" not in output
 
 
+def test_published_deep_dive_is_ignored_in_daily_render() -> None:
+    # Deep dive is a weekly-only feature; a crafted daily archive must not leak it.
+    baseline = render_report(archived_daily(deep_dive=None))
+    output = render_report(archived_daily(deep_dive=deep_dive()))
+    assert output == baseline
+    assert DEEP_DIVE_HEADING not in output
+
+
 @pytest.mark.parametrize(
     ("segment", "total_segments"),
     [(1, 1), (1, 3), (3, 3), (10, 12)],

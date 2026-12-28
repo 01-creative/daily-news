@@ -31,6 +31,7 @@ from briefing.deep_dive import (
     build_deep_dive_prompt,
     has_published_for_date,
     load_plan,
+    plan_content_changed,
     previous_deep_dive_segments,
     validate_deep_dive_output,
 )
@@ -367,6 +368,41 @@ def _tool_log_entries(runs: Sequence[tuple[str, Any]]) -> list[dict[str, Any]]:
     return entries
 
 
+def _nonneg_int(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _main_usage_totals(
+    usage_snapshot: Mapping[str, Any], runs: Sequence[tuple[str, Any]]
+) -> tuple[int | None, int | None]:
+    """Main/repair token totals with fallback to the latest run when /usage lagged."""
+    snapshot_total = _nonneg_int(usage_snapshot.get("total_tokens"))
+    snapshot_requests = _nonneg_int(usage_snapshot.get("requests"))
+    run_totals = [
+        _nonneg_int(getattr(run, "usage_total", None))
+        for phase, run in runs
+        if phase in ("main", "repair")
+    ]
+    run_requests = [
+        _nonneg_int(getattr(run, "usage_requests_delta", None))
+        for phase, run in runs
+        if phase in ("main", "repair")
+    ]
+    known_totals = [value for value in [snapshot_total, *run_totals] if value is not None]
+    total = max(known_totals) if known_totals else None
+    request_sum = sum(value for value in run_requests if value is not None)
+    # Snapshot may lag a repair; run deltas are the freshest lower bound.
+    if snapshot_requests is not None:
+        requests = max(snapshot_requests, request_sum)
+    elif run_requests and any(value is not None for value in run_requests):
+        requests = request_sum
+    else:
+        requests = None
+    return total, requests
+
+
 def _run_deep_dive(
     *,
     context: Mapping[str, Any],
@@ -395,6 +431,7 @@ def _run_deep_dive(
         "usage": {},
         "prompt_sha256": None,
         "remaining_before": None,
+        "usage_attempted": False,
     }
     publish_date = context["publish_date"]
     try:
@@ -405,9 +442,11 @@ def _run_deep_dive(
     if has_published_for_date(previous_plan, publish_date):
         result["skip_reason"] = "本周已发布过长篇解读（重跑跳过）"
         return result
-    main_total = main_usage.get("total_tokens")
-    main_total_int = int(main_total) if isinstance(main_total, int) else 0
-    remaining = cfg.max_tokens - main_total_int
+    main_total, _main_requests = _main_usage_totals(main_usage, runs)
+    if main_total is None:
+        result["skip_reason"] = "无法确认主报告 token 用量，跳过长篇解读"
+        return result
+    remaining = cfg.max_tokens - main_total
     result["remaining_before"] = remaining
     if remaining < MIN_REMAINING_TOKENS:
         result["skip_reason"] = (
@@ -429,12 +468,13 @@ def _run_deep_dive(
         return result
     result["prompt_sha256"] = prompt_sha256(prompt)
     deep_timeout = _env_int(
-        "BRIEFING_DEEP_DIVE_TIMEOUT_SECONDS", 900, minimum=120, maximum=1800
+        "BRIEFING_DEEP_DIVE_TIMEOUT_SECONDS", 600, minimum=120, maximum=1200
     )
     deep_usage: dict[str, Any] = {}
     run = None
     sandbox_error: str | None = None
     try:
+        result["usage_attempted"] = True
         with Sandbox(
             image=image_name,
             run_dir=raw_dir,
@@ -456,6 +496,26 @@ def _run_deep_dive(
                     pass
     except Exception as exc:  # keep main publishable on any transport failure
         sandbox_error = type(exc).__name__
+    if run is not None:
+        # /usage can fail/lag after an agent run; the run's own totals are the
+        # fresh lower bound.  If neither is usable, keep usage unknown rather
+        # than reporting main-only totals as actual.
+        if _nonneg_int(deep_usage.get("total_tokens")) is None:
+            fallback_total = _nonneg_int(getattr(run, "usage_total", None))
+            fallback_requests = _nonneg_int(
+                getattr(run, "usage_requests_delta", None)
+            )
+            if fallback_total is not None:
+                deep_usage = {
+                    "total_tokens": fallback_total,
+                    "requests": fallback_requests,
+                }
+        elif _nonneg_int(deep_usage.get("requests")) is None:
+            fallback_requests = _nonneg_int(
+                getattr(run, "usage_requests_delta", None)
+            )
+            if fallback_requests is not None:
+                deep_usage = {**deep_usage, "requests": fallback_requests}
     result["usage"] = deep_usage
     if sandbox_error is not None:
         result["skip_reason"] = f"深读沙箱失败（{sandbox_error}）"
@@ -496,9 +556,7 @@ def _run_deep_dive(
     except DeepDiveError as exc:
         result["skip_reason"] = f"深读校验失败: {exc}"
         return result
-    plan_changed = json.dumps(
-        new_plan, ensure_ascii=False, sort_keys=True
-    ) != json.dumps(previous_plan, ensure_ascii=False, sort_keys=True)
+    plan_changed = plan_content_changed(previous_plan, new_plan)
     result["plan"] = new_plan
     result["plan_changed"] = plan_changed
     if archive is None:
@@ -541,7 +599,10 @@ def generate_report(
         cfg: UpdateConfig = load_update_config(config_path)
     except Exception as exc:
         raise GenerationError(f"配置错误: {exc}") from None
-    deep_dive_enabled = bool(context["deep_dive"] or cfg.deep_dive)
+    # The repo config is the only enable switch.  A stale plan payload (from a
+    # run started before the config changed, or a manually supplied plan file)
+    # must not trigger the second model call.
+    deep_dive_enabled = bool(cfg.deep_dive)
     if deep_dive_enabled and report_type != "weekly":
         raise GenerationError("长篇解读（experimental.deep_dive）仅支持周报")
     api_key = env.get("ANTHROPIC_AUTH_TOKEN", "").strip()
@@ -898,6 +959,7 @@ def generate_report(
     markdown = main_markdown
     deep_dive_units: int | None = None
     deep_usage: Mapping[str, Any] = {}
+    deep_attempted = False
     deep_plan_sha: str | None = None
     deep_dive_audit: dict[str, Any] = {"enabled": False, "status": "disabled"}
     if deep_dive_enabled:
@@ -929,6 +991,7 @@ def generate_report(
             }
         raw_deep_usage = deep_result.get("usage")
         deep_usage = raw_deep_usage if isinstance(raw_deep_usage, Mapping) else {}
+        deep_attempted = bool(deep_result.get("usage_attempted"))
         plan = deep_result.get("plan")
         archive = deep_result.get("archive")
         units_candidate = deep_result.get("units")
@@ -972,6 +1035,7 @@ def generate_report(
             "plan_sha256": deep_plan_sha,
             "prompt_sha256": deep_result.get("prompt_sha256"),
             "remaining_before": deep_result.get("remaining_before"),
+            "usage_attempted": deep_attempted,
         }
 
     failed_sections = tuple(
@@ -984,18 +1048,20 @@ def generate_report(
     tool_entries_text = "".join(
         json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n" for item in tool_entries
     )
-    main_total_raw = usage_snapshot.get("total_tokens")
-    main_requests_raw = usage_snapshot.get("requests")
-    deep_total_raw = deep_usage.get("total_tokens", 0) if deep_usage else 0
-    deep_requests_raw = deep_usage.get("requests", 0) if deep_usage else 0
+    main_total, main_requests = _main_usage_totals(usage_snapshot, runs)
+    if deep_attempted:
+        deep_total = _nonneg_int(deep_usage.get("total_tokens"))
+        deep_requests = _nonneg_int(deep_usage.get("requests"))
+    else:
+        deep_total, deep_requests = 0, 0
     total_tokens = (
-        int(main_total_raw) + int(deep_total_raw)
-        if isinstance(main_total_raw, int)
+        main_total + deep_total
+        if main_total is not None and deep_total is not None
         else None
     )
     requests = (
-        int(main_requests_raw) + int(deep_requests_raw)
-        if isinstance(main_requests_raw, int)
+        main_requests + deep_requests
+        if main_requests is not None and deep_requests is not None
         else None
     )
     token_usage = {

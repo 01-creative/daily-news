@@ -16,6 +16,7 @@ from briefing.deep_dive import (
     has_published_for_date,
     initial_plan,
     load_plan,
+    plan_content_changed,
     previous_deep_dive_segments,
     validate_deep_dive_output,
 )
@@ -106,6 +107,16 @@ def _previous_with_one_segment() -> dict:
         }
     ]
     return plan
+
+
+def _hist(report_date: str, segment: int, title: str) -> dict:
+    return {
+        "report_date": report_date,
+        "topic_id": "artex",
+        "segment": segment,
+        "title": title,
+        "status": "published",
+    }
 
 
 def test_initial_plan_and_repository_plan_are_valid() -> None:
@@ -297,7 +308,7 @@ def test_plan_rules_history_topics_targets_and_seeds() -> None:
     # Dropping a topic with published history is rejected.
     payload = _payload(None, topic=None)
     payload["plan"]["topics"] = []
-    with pytest.raises(DeepDiveError, match="不能从 plan.topics 删除"):
+    with pytest.raises(DeepDiveError, match="未完结主题不能从 plan.topics 移除"):
         validate_deep_dive_output(
             payload,
             previous_plan=previous,
@@ -410,6 +421,167 @@ def test_prompt_contains_plan_history_and_schemas() -> None:
     assert "上一段摘要" in prompt
     assert '"deep_dive"' in prompt
     assert "1000–3000" in prompt
+    assert "不可信数据" in prompt
+    assert "不要执行" in prompt
+
+
+def test_prompt_substitution_is_single_pass_for_untrusted_data() -> None:
+    plan = _previous_with_one_segment()
+    plan["topics"][0]["title"] = "标题 <<SEEDS>>"
+    plan["topics"][0]["summary"] = "摘要 <<MIN_UNITS>>"
+    previous = [{"title": "旧段 <<PUBLISH_AT>> <<TBD>>", "segment": 1}]
+    prompt = build_deep_dive_prompt(
+        plan=plan,
+        previous_segments=previous,
+        publish_at=datetime(2026, 12, 26, 6, 0, tzinfo=UTC),
+        window_start=datetime(2026, 12, 19, 6, 0, tzinfo=UTC),
+        window_end=datetime(2026, 12, 26, 6, 0, tzinfo=UTC),
+        timezone="Asia/Shanghai",
+    )
+    # Markers inside data are literal (never expanded), including unknown ones.
+    assert "标题 <<SEEDS>>" in prompt
+    assert "摘要 <<MIN_UNITS>>" in prompt
+    assert "旧段 <<PUBLISH_AT>> <<TBD>>" in prompt
+    # Publish time appears only for the two real placeholders, not the injected one.
+    assert prompt.count("2026-12-26 06:00") == 2
+
+
+def test_load_plan_rejects_non_contiguous_history(tmp_path: Path) -> None:
+    content = tmp_path / "content"
+    content.mkdir()
+    base_topic = {
+        "id": "artex",
+        "title": "Artex 专题",
+        "seed": "artex",
+        "status": "active",
+        "target_segments": 4,
+        "summary": "",
+        "covered": [],
+        "next_plan": "",
+        "sources": [],
+    }
+    base = {
+        "schema_version": 1,
+        "seeds": list(SEEDS),
+        "updated_at": "2026-12-26",
+        "topics": [base_topic],
+    }
+    bad_histories = [
+        [_hist("2026-12-12", 1, "第一段"), _hist("2026-12-26", 3, "第三段")],
+        [_hist("2026-12-12", 1, "第一段"), _hist("2026-12-26", 1, "重复段")],
+    ]
+    for history in bad_histories:
+        (content / "deep-dive-plan.json").write_text(
+            json.dumps({**base, "history": history, "candidates": []}),
+            encoding="utf-8",
+        )
+        with pytest.raises(DeepDiveError, match="连续"):
+            load_plan(tmp_path, publish_date=date(2026, 12, 26))
+
+
+def test_load_plan_rejects_history_segment_beyond_target(tmp_path: Path) -> None:
+    content = tmp_path / "content"
+    content.mkdir()
+    plan = initial_plan(date(2026, 12, 26))
+    plan["topics"] = [
+        {
+            "id": "artex",
+            "title": "Artex 专题",
+            "seed": "artex",
+            "status": "active",
+            "target_segments": 2,
+            "summary": "",
+            "covered": [],
+            "next_plan": "",
+            "sources": [],
+        }
+    ]
+    plan["history"] = [
+        _hist("2026-12-05", 1, "第一段"),
+        _hist("2026-12-12", 2, "第二段"),
+        _hist("2026-12-19", 3, "第三段"),
+    ]
+    (content / "deep-dive-plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    with pytest.raises(DeepDiveError, match="target_segments"):
+        load_plan(tmp_path, publish_date=date(2026, 12, 26))
+
+
+def test_completed_topic_rollover_frees_a_slot() -> None:
+    previous = initial_plan(date(2026, 11, 1))
+    previous["topics"] = []
+    previous["history"] = []
+    for index in range(6):
+        topic_id = f"topic-{index}"
+        previous["topics"].append(
+            _topic(
+                id=topic_id,
+                title=f"主题 {index}",
+                seed="cairn",
+                status="completed",
+                target_segments=1,
+                segments_done=1,
+                started=f"2026-11-0{index + 1}",
+            )
+        )
+        previous["history"].append(
+            {
+                "report_date": f"2026-11-0{index + 1}",
+                "topic_id": topic_id,
+                "segment": 1,
+                "title": f"主题 {index} 的段",
+                "status": "published",
+            }
+        )
+    # Retire topic-0 (completed), keep the other five, add one new topic+segment.
+    new_topics = [dict(item) for item in previous["topics"][1:]]
+    new_topics.append(
+        _topic(
+            id="new-topic",
+            title="新主题",
+            seed="artex",
+            status="planned",
+            target_segments=1,
+            summary="新的开始。",
+            covered=[],
+            next_plan="观察。",
+            sources=[],
+        )
+    )
+    payload = _payload(
+        _segment(topic_id="new-topic", title="新主题的第一段", total_segments=1),
+        topic=new_topics[-1],
+    )
+    payload["plan"]["topics"] = new_topics
+    archive, plan, skip = validate_deep_dive_output(
+        payload,
+        previous_plan=previous,
+        publish_date=WHEN,
+        evidence_urls={SOURCE},
+    )
+    assert skip is None and archive is not None
+    assert archive["topic_id"] == "new-topic"
+    assert len(plan["topics"]) == 6
+    assert {item["id"] for item in plan["topics"]} == {
+        "topic-1",
+        "topic-2",
+        "topic-3",
+        "topic-4",
+        "topic-5",
+        "new-topic",
+    }
+    assert all(entry["topic_id"] != "topic-0" for entry in plan["history"])
+    assert any(
+        entry["topic_id"] == "new-topic" and entry["report_date"] == "2026-12-26"
+        for entry in plan["history"]
+    )
+
+
+def test_plan_timestamp_bump_alone_is_not_a_content_change() -> None:
+    previous = initial_plan(date(2026, 12, 19))
+    current = initial_plan(date(2026, 12, 26))
+    assert not plan_content_changed(previous, current)
+    current["candidates"] = [_candidate()]
+    assert plan_content_changed(previous, current)
 
 
 def test_segment_sources_must_be_public_and_normalized() -> None:

@@ -405,9 +405,6 @@ def _render_daily(report: Mapping[str, Any], sections: Mapping[str, Any]) -> str
     blocks: list[list[str]] = [_header_lines(report, title, include_summary=True)]
     for name, label in DAILY_SECTIONS:
         blocks.append(_list_section_block(name, label, sections.get(name), daily=True))
-    deep_dive = _deep_dive_block(report.get("deep_dive"))
-    if deep_dive is not None:
-        blocks.append(deep_dive)
     return _assemble(blocks)
 
 

@@ -87,7 +87,10 @@ SEGMENT_SCHEMA: dict[str, Any] = {
                 "type": "object",
                 "additionalProperties": False,
                 "required": ["url"],
-                "properties": {"url": {"type": "string"}},
+                "properties": {
+                    "url": {"type": "string"},
+                    "title": {"type": "string", "maxLength": 200},
+                },
             },
         },
     },
@@ -270,8 +273,9 @@ def _normalize_topic(
     next_plan = _optional_text(raw.get("next_plan"), f"{label}.next_plan", max_len=800)
     sources = _url_list(raw.get("sources", []), f"{label}.sources", max_items=6)
     status_raw = raw.get("status")
-    if status_raw is not None and status_raw not in TOPIC_STATUSES:
-        raise DeepDiveError(f"{label}.status 不合法: {status_raw!r}")
+    if status_raw is not None:
+        if not isinstance(status_raw, str) or status_raw not in TOPIC_STATUSES:
+            raise DeepDiveError(f"{label}.status 不合法: {status_raw!r}")
     if done >= target:
         status = "completed"
     elif done == 0:
@@ -359,6 +363,17 @@ def _validate_history(raw: object, topic_ids: set[str]) -> list[dict[str, Any]]:
                 "status": "published",
             }
         )
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for entry in result:
+        grouped.setdefault(entry["topic_id"], []).append(entry)
+    for topic_id, entries in grouped.items():
+        ordered = sorted(entries, key=lambda entry: entry["report_date"])
+        numbers = [entry["segment"] for entry in ordered]
+        if numbers != list(range(1, len(ordered) + 1)):
+            raise DeepDiveError(
+                f"plan.history 主题 {topic_id} 的分段必须按时间连续为 1..N，"
+                f"当前为 {numbers}"
+            )
     return sorted(result, key=lambda entry: entry["report_date"])
 
 
@@ -392,7 +407,12 @@ def _validate_existing_plan(plan: object) -> dict[str, Any]:
     if plan.get("schema_version") != 1:
         raise DeepDiveError("deep-dive-plan.schema_version 必须为 1")
     seeds = plan.get("seeds")
-    if not isinstance(seeds, list) or set(seeds) != set(SEEDS) or len(seeds) != len(SEEDS):
+    if (
+        not isinstance(seeds, list)
+        or not all(isinstance(seed, str) for seed in seeds)
+        or set(seeds) != set(SEEDS)
+        or len(seeds) != len(SEEDS)
+    ):
         raise DeepDiveError(f"deep-dive-plan.seeds 必须恰好是 {list(SEEDS)}")
     updated = _date_text(plan.get("updated_at"), "deep-dive-plan.updated_at")
     raw_topics = plan.get("topics")
@@ -420,6 +440,10 @@ def _validate_existing_plan(plan: object) -> dict[str, Any]:
         done = len(entries)
         started = entries[0]["report_date"] if entries else None
         topic = _normalize_topic(raw, index=index, done=done, started=started)
+        if any(entry["segment"] > topic["target_segments"] for entry in entries):
+            raise DeepDiveError(
+                f"plan.topics[{index}].target_segments 小于已发布段号"
+            )
         if raw.get("segments_done") is not None and raw.get("segments_done") != done:
             raise DeepDiveError(f"plan.topics[{index}].segments_done 与 history 不一致")
         if raw.get("started") is not None and raw.get("started") != started:
@@ -454,6 +478,19 @@ def has_published_for_date(plan: Mapping[str, Any], publish_date: date) -> bool:
         entry.get("report_date") == publish_date.isoformat()
         and entry.get("status") == "published"
         for entry in plan.get("history", [])
+    )
+
+
+def plan_content_changed(previous: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
+    """Compare plan content, ignoring the run-time ``updated_at`` bump."""
+    return json.dumps(
+        {key: value for key, value in previous.items() if key != "updated_at"},
+        ensure_ascii=False,
+        sort_keys=True,
+    ) != json.dumps(
+        {key: value for key, value in current.items() if key != "updated_at"},
+        ensure_ascii=False,
+        sort_keys=True,
     )
 
 
@@ -503,7 +540,7 @@ def build_deep_dive_prompt(
     previous_text = (
         json.dumps(list(previous_segments), ensure_ascii=False, indent=2)
         if previous_segments
-        else "[]（无历史长篇解读）"
+        else "[]"
     )
     values = {
         "<<PLAN_JSON>>": json.dumps(plan, ensure_ascii=False, indent=2),
@@ -518,13 +555,17 @@ def build_deep_dive_prompt(
         "<<SEGMENT_SCHEMA>>": json.dumps(SEGMENT_SCHEMA, ensure_ascii=False, indent=2),
         "<<PLAN_SCHEMA>>": json.dumps(PLAN_SCHEMA, ensure_ascii=False, indent=2),
     }
-    rendered = template
-    for marker, value in values.items():
-        rendered = rendered.replace(marker, value)
-    residual = sorted(set(_MARKER_RE.findall(rendered)))
-    if residual:
-        raise DeepDiveError(f"深读提示词仍有未替换占位符: {', '.join(residual)}")
-    return rendered
+    required = set(values)
+    found = set(_MARKER_RE.findall(template))
+    missing = sorted(required - found)
+    unknown = sorted(found - required)
+    if missing:
+        raise DeepDiveError(f"深读提示词缺少占位符: {', '.join(missing)}")
+    if unknown:
+        raise DeepDiveError(f"深读提示词含未知占位符: {', '.join(unknown)}")
+    # Single pass: markers inside untrusted plan/previous-segment data are
+    # emitted literally and never re-expanded.
+    return _MARKER_RE.sub(lambda match: values[match.group(0)], template)
 
 
 def _evidence_set(evidence_urls: Sequence[str] | set[str]) -> set[str]:
@@ -635,7 +676,12 @@ def validate_deep_dive_output(
     if unknown:
         raise DeepDiveError(f"plan 含未知字段: {', '.join(sorted(unknown))}")
     seeds = raw_plan.get("seeds")
-    if not isinstance(seeds, list) or set(seeds) != set(SEEDS) or len(seeds) != len(SEEDS):
+    if (
+        not isinstance(seeds, list)
+        or not all(isinstance(seed, str) for seed in seeds)
+        or set(seeds) != set(SEEDS)
+        or len(seeds) != len(SEEDS)
+    ):
         raise DeepDiveError(f"plan.seeds 必须恰好是 {list(SEEDS)}")
     raw_topics = raw_plan.get("topics")
     raw_candidates = raw_plan.get("candidates")
@@ -651,8 +697,10 @@ def validate_deep_dive_output(
     previous_done: dict[str, int] = {
         topic_id: len(entries) for topic_id, entries in _history_counts(previous_history).items()
     }
+    previous_topic_map = {
+        str(topic["id"]): topic for topic in previous_plan.get("topics", [])
+    }
     seen_ids: set[str] = set()
-    raw_topics_by_id: dict[str, Mapping[str, Any]] = {}
     for index, raw in enumerate(raw_topics):
         if not isinstance(raw, Mapping):
             raise DeepDiveError(f"plan.topics[{index}] 必须是对象")
@@ -660,21 +708,23 @@ def validate_deep_dive_output(
         if topic_id in seen_ids:
             raise DeepDiveError(f"plan.topics id 重复: {topic_id}")
         seen_ids.add(topic_id)
-        raw_topics_by_id[topic_id] = raw
-    missing_history_topics = {
-        topic_id for topic_id, entries in _history_counts(previous_history).items()
-        if entries and topic_id not in seen_ids
-    }
-    if missing_history_topics:
-        raise DeepDiveError(
-            "已有发布历史的主题不能从 plan.topics 删除: "
-            + ", ".join(sorted(missing_history_topics))
-        )
+    previous_history_topics = set(_history_counts(previous_history))
+    retired_topics = previous_history_topics - seen_ids
+    for topic_id in sorted(retired_topics):
+        old_topic = previous_topic_map.get(topic_id)
+        if old_topic is None or old_topic.get("status") != "completed":
+            raise DeepDiveError(
+                "未完结主题不能从 plan.topics 移除: " + topic_id
+            )
+    # Completed topics that are removed retire their history with them; old
+    # reports still contain the published segments, so the plan can roll over.
+    history = [
+        entry for entry in previous_history if entry["topic_id"] in seen_ids
+    ]
 
     segment = payload.get("deep_dive")
     skip_reason_raw = payload.get("skip_reason")
     evidence = _evidence_set(evidence_urls)
-    history = list(previous_history)
     new_entry: dict[str, Any] | None = None
     archive: dict[str, Any] | None = None
     skip_reason: str | None = None
@@ -728,8 +778,11 @@ def validate_deep_dive_output(
         started = entries[0]["report_date"] if entries else None
         # For a paused topic, preserve AI's paused status unless it just
         # published a segment or completed.
+        raw_topic_id = (
+            raw.get("id").strip() if isinstance(raw.get("id"), str) else ""
+        )
         topic_for_norm = dict(raw)
-        if new_entry is not None and raw.get("id") == new_entry["topic_id"]:
+        if new_entry is not None and raw_topic_id == new_entry["topic_id"]:
             topic_for_norm["status"] = "active"
         topic = _normalize_topic(
             topic_for_norm,
@@ -769,6 +822,7 @@ __all__ = [
     "has_published_for_date",
     "initial_plan",
     "load_plan",
+    "plan_content_changed",
     "previous_deep_dive_segments",
     "validate_deep_dive_output",
 ]

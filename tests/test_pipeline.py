@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -187,11 +187,13 @@ class FakeSandbox:
     sessions: list[AgentSession] = []
     phases: list[str] = []
     prompts: list[str] = []
+    instances: list[FakeSandbox] = []
     usage_payload: dict = {"max_tokens": 3000000, "total_tokens": 100, "requests": 1}
 
     def __init__(self, **kwargs: object) -> None:
         self.kwargs = kwargs
         self.phase_prompts: list[tuple[str, str]] = []
+        type(self).instances.append(self)
 
     def __enter__(self) -> FakeSandbox:
         return self
@@ -228,6 +230,7 @@ def fake_sandbox(monkeypatch: pytest.MonkeyPatch):
     FakeSandbox.sessions = []
     FakeSandbox.phases = []
     FakeSandbox.prompts = []
+    FakeSandbox.instances = []
     FakeSandbox.usage_payload = {
         "max_tokens": 3_000_000,
         "total_tokens": 100,
@@ -413,7 +416,7 @@ def test_enabled_deep_dive_runs_second_call_and_publishes_segment(
     deep = _session(_deep_payload(), [DEEP_URL])
     FakeSandbox.sessions = [main, deep]
     plan = dict(PLAN)
-    plan["deep_dive"] = True
+    # Config is authoritative; the plan's own copy is deliberately stale/false.
     result = pipeline.generate_report(
         plan=plan,
         config_path=_deep_config(tmp_path),
@@ -425,6 +428,10 @@ def test_enabled_deep_dive_runs_second_call_and_publishes_segment(
     )
     assert result.failed_sections == ()
     assert FakeSandbox.phases == ["main", "deep_dive"]
+    assert [item.kwargs["max_tokens"] for item in FakeSandbox.instances] == [
+        3_000_000,
+        2_999_900,
+    ]
     markdown = (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
     assert "━━━━ 长篇解读 ━━━━" in markdown
     assert "【连载 1/1】Artex 专题：公开线索连载" in markdown
@@ -452,6 +459,62 @@ def test_enabled_deep_dive_runs_second_call_and_publishes_segment(
         (tmp_path / "out" / "audit" / "tool-calls.jsonl").read_text(encoding="utf-8").splitlines()
     )
     assert any(json.loads(line)["phase"] == "deep_dive" for line in tool_lines)
+
+
+def test_plan_deep_dive_flag_does_not_override_config_off(
+    tmp_path: Path, fake_sandbox
+) -> None:
+    report = _report()
+    FakeSandbox.sessions = [_session(report, [VULN_URL, PAPER_URL])]
+    plan = dict(PLAN)
+    plan["deep_dive"] = True
+    result = pipeline.generate_report(
+        plan=plan,
+        config_path=CONFIG,
+        repo_root=tmp_path / "repo",
+        out_dir=tmp_path / "out",
+        raw_dir=tmp_path / "raw",
+        image="test-image",
+        env={"ANTHROPIC_AUTH_TOKEN": "test-api-key"},
+    )
+    assert result.failed_sections == ()
+    assert FakeSandbox.phases == ["main"]
+    assert not (tmp_path / "out" / "deep-dive-plan.json").exists()
+    stored = json.loads((tmp_path / "out" / "report.json").read_text(encoding="utf-8"))
+    assert stored["deep_dive"] is None
+    audit = json.loads((tmp_path / "out" / "audit" / "run.json").read_text(encoding="utf-8"))
+    assert audit["deep_dive"] == {"enabled": False, "status": "disabled"}
+
+
+def test_daily_config_off_ignores_stale_plan_deep_dive_true(
+    tmp_path: Path, fake_sandbox
+) -> None:
+    daily_config = tmp_path / "daily-off.toml"
+    daily_config.write_text(
+        CONFIG.read_text(encoding="utf-8").replace(
+            'report_type = "weekly"', 'report_type = "daily"'
+        ),
+        encoding="utf-8",
+    )
+    report = _daily_report()
+    FakeSandbox.sessions = [
+        _session(report, [VULN_URL, PAPER_URL, NEWS_URL])
+    ]
+    plan = dict(DAILY_PLAN)
+    plan["deep_dive"] = True
+    result = pipeline.generate_report(
+        plan=plan,
+        config_path=daily_config,
+        repo_root=tmp_path / "repo",
+        out_dir=tmp_path / "out",
+        raw_dir=tmp_path / "raw",
+        image="test-image",
+        env={"ANTHROPIC_AUTH_TOKEN": "test-api-key"},
+    )
+    assert result.failed_sections == ()
+    assert FakeSandbox.phases == ["main"]
+    stored = json.loads((tmp_path / "out" / "report.json").read_text(encoding="utf-8"))
+    assert stored["deep_dive"] is None
 
 
 def test_deep_dive_is_skipped_when_budget_is_insufficient(
@@ -518,6 +581,112 @@ def test_invalid_deep_dive_output_does_not_block_main_report(
     assert not (tmp_path / "out" / "deep-dive-plan.json").exists()
     audit = json.loads((tmp_path / "out" / "audit" / "run.json").read_text(encoding="utf-8"))
     assert audit["token_usage"]["total_tokens"] == 200
+
+
+def test_deep_dive_budget_falls_back_to_run_usage_when_snapshot_missing(
+    tmp_path: Path, fake_sandbox
+) -> None:
+    cfg = SimpleNamespace(max_tokens=3_000_000, timezone="Asia/Shanghai")
+    context = {"publish_date": date(2026, 12, 26)}
+    runs = [
+        (
+            "main",
+            SimpleNamespace(usage_total=2_999_000, usage_requests_delta=55),
+        )
+    ]
+    result = pipeline._run_deep_dive(
+        context=context,
+        cfg=cfg,
+        repo_root=tmp_path / "repo",
+        raw_dir=tmp_path / "raw",
+        image_name="test-image",
+        api_key="test-api-key",
+        model="test-model",
+        main_usage={},
+        runs=runs,
+        attempts=[],
+        evidence=set(),
+    )
+    assert result["status"] == "skipped"
+    assert result["remaining_before"] == 1000
+    assert "预算不足" in result["skip_reason"]
+    assert FakeSandbox.phases == []
+
+
+def test_main_usage_totals_prefers_freshest_run_totals() -> None:
+    stale_run = SimpleNamespace(usage_total=500_000, usage_requests_delta=4)
+    repaired_run = SimpleNamespace(usage_total=600_000, usage_requests_delta=2)
+    total, requests = pipeline._main_usage_totals(
+        {"total_tokens": 500_000, "requests": 4},
+        [("main", stale_run), ("repair", repaired_run)],
+    )
+    assert total == 600_000
+    assert requests == 6
+    total, requests = pipeline._main_usage_totals({}, [("main", stale_run)])
+    assert (total, requests) == (500_000, 4)
+    assert pipeline._main_usage_totals({}, []) == (None, None)
+
+
+def test_deep_usage_falls_back_to_run_when_snapshot_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from briefing.sandbox import SandboxError
+
+    deep_session = _session(_deep_payload(), [DEEP_URL])
+
+    class UsageFailDeepSandbox:
+        def __init__(self, **kwargs: object) -> None:
+            self.kwargs = kwargs
+
+        def __enter__(self) -> UsageFailDeepSandbox:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            return None
+
+        def run_agent(self, *, phase: str, prompt: str, timeout_seconds: int | None = None):
+            return SimpleNamespace(
+                phase=phase,
+                session=deep_session,
+                exit_code=0,
+                timed_out=False,
+                duration_seconds=0.1,
+                stdout_path=Path("x"),
+                stderr_path=Path("x"),
+                stdout_text="",
+                stderr_tail="",
+                usage_total=500,
+                usage_delta=500,
+                usage_requests_delta=3,
+                error=None,
+            )
+
+        def usage(self) -> dict:
+            raise SandboxError("usage endpoint unavailable")
+
+    monkeypatch.setattr(pipeline, "Sandbox", UsageFailDeepSandbox)
+    cfg = SimpleNamespace(max_tokens=3_000_000, timezone="Asia/Shanghai")
+    result = pipeline._run_deep_dive(
+        context={
+            "publish_date": date(2026, 12, 26),
+            "publish_at": datetime(2026, 12, 26, 6, 0, tzinfo=UTC),
+            "window_start": datetime(2026, 12, 19, 6, 0, tzinfo=UTC),
+            "window_end": datetime(2026, 12, 26, 6, 0, tzinfo=UTC),
+        },
+        cfg=cfg,
+        repo_root=tmp_path / "repo",
+        raw_dir=tmp_path / "raw",
+        image_name="test-image",
+        api_key="test-api-key",
+        model="test-model",
+        main_usage={"total_tokens": 100, "requests": 1},
+        runs=[],
+        attempts=[],
+        evidence=set(),
+    )
+    assert result["status"] == "published"
+    assert result["usage_attempted"] is True
+    assert result["usage"] == {"total_tokens": 500, "requests": 3}
 
 
 def test_deep_dive_skip_with_plan_update_commits_only_the_plan(
