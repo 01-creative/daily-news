@@ -16,6 +16,7 @@ objects forbid unknown fields; all text fields are plain strings.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 SCHEMA_DIALECT = "https://json-schema.org/draft/2020-12/schema"
@@ -270,3 +271,52 @@ def section_schema(report_type: str, section: str) -> dict[str, Any]:
         raise ValueError(
             f"report_type {report_type!r} 没有栏目 {section!r}"
         ) from None
+
+
+def report_schema(report_type: str) -> dict[str, Any]:
+    """Return the complete top-level JSON Schema for one raw report type.
+
+    The returned schema is a standalone ``object`` schema that embeds (copies
+    of) ``SECTION_SCHEMAS`` rather than referencing them, so the prompt can
+    show a single self-contained document to the model.  It stays in sync with
+    the constants above:
+
+    * top-level properties are exactly ``ALLOWED_TOP_LEVEL_KEYS[report_type]``
+      and unknown top-level fields are rejected (``additionalProperties: false``);
+    * top-level ``required`` lists ``MAIN_SECTIONS[report_type]``;
+    * weekly ``judgment`` is optional and may also be ``null``;
+    * daily ``summary`` / ``extended`` are optional.
+
+    Every call returns a fresh deep copy, so callers and tests cannot mutate
+    the module-level schema constants through the returned object.
+
+    Raises:
+        ValueError: unknown ``report_type``.
+    """
+    if report_type not in REPORT_TYPES:
+        raise ValueError(f"不支持的 report_type: {report_type!r}")
+
+    properties: dict[str, Any] = {
+        name: deepcopy(SECTION_SCHEMAS[report_type][name])
+        for name in SECTION_ORDER[report_type]
+    }
+    if report_type == "weekly":
+        # ``judgment`` is optional; ``null`` is allowed as "no judgment".
+        properties[JUDGMENT_SECTION] = {
+            "anyOf": [
+                {"type": "null"},
+                deepcopy(SECTION_SCHEMAS["weekly"][JUDGMENT_SECTION]),
+            ]
+        }
+    else:
+        for field in DAILY_OPTIONAL_FIELDS:
+            properties[field] = deepcopy(ENVELOPE_SCHEMAS[field])
+
+    return {
+        "$schema": SCHEMA_DIALECT,
+        "title": f"{report_type} briefing report",
+        "type": "object",
+        "additionalProperties": False,
+        "required": list(MAIN_SECTIONS[report_type]),
+        "properties": properties,
+    }
