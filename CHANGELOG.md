@@ -14,3 +14,4 @@
 - **2026-12-28** — 建立治理基线：默认分支迁移为 `main`，增加 CI、快照 tag 工作流、PR 模板、Dependabot 与仓库规则；移除旧的直推 `main` 周报 workflow，等待新管线切换。为什么：旧的自动化没有校验且给代理 shell/密钥权限，需要先把变更入口和资产生命周期管住。
 - **2026-12-28** — 移除旧版 `scripts/daily-briefing/` 脚本、旧提示词及旧字数测试，内容生成改由新核心模块与新提示词承担；`pytest` 通过 `pyproject.toml` 的 `pythonpath=["."]` 导入 `briefing`。为什么：避免两套计数/提示词口径并存。
 - **2026-12-28** — `tag.yml` 在快照 tag 之外，为报告直推提交新增 `report-weekly-YYYY-MM-DD` / `report-daily-YYYY-MM-DD` 标签；`briefing.yml` 固定所有 Actions SHA、artifact 保留 90 天、生成与发布 job 的 secrets 分离。为什么：发布可追溯、密钥不进入 agent 运行环境。
+- **2026-12-28** — CI 增加 runtime 镜像构建与只读冒烟（`docker build` + 镜像内 Claude Code 版本/模块导入），使 Dockerfile/固定版本问题在 PR 阶段暴露；不调用模型、不接触 secrets。

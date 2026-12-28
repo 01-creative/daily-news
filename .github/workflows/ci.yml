@@ -17,7 +17,7 @@ concurrency:
 jobs:
   ci:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,3 +37,15 @@ jobs:
 
       - name: Test
         run: pytest -q
+
+      - name: Build runtime image
+        run: docker build --file briefing/sandbox/Dockerfile --tag briefing-agent:ci .
+
+      - name: Smoke test runtime image
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm briefing-agent:ci \
+            node /app/node_modules/@anthropic-ai/claude-code/cli-wrapper.cjs --version
+          docker run --rm briefing-agent:ci \
+            python3 -c "import briefing.relay, briefing.claude; print('runtime imports ok')"
