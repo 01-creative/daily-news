@@ -6,8 +6,11 @@
 
 - **2026-12-28** — 内容管线核心：`briefing/` 下的配置/调度、周报/日报 JSON Schema、逐栏目校验（来源可追溯、时间窗、去重与跟进、空栏目、HTML/危险链接、数量/长度）、确定性渲染，以及 `briefing/prompts/` 的周报/日报提示词；新增 `config/update.toml` 与对应测试。为什么：把"可校验、可打回、可复盘"从提示词约束变成程序约束，并为部分发布提供逐栏目结果。
 - **2026-12-28** — `requirements.txt` 固定运行时依赖（jsonschema/requests/tzdata）；`requirements-dev.txt` 复用运行时依赖。为什么：本地与 CI 依赖一致、时区数据可复现。
+- **2026-12-28** — 沙箱运行时与发布：Docker 隔离的 Claude Code 运行（仅 WebSearch/WebFetch/Bash、无仓库/密钥挂载）、本地 relay（key 隔离 + 3M token 熔断/usage）、逐栏目校验 + 一次打回 + 5000 units 硬门禁、确定性渲染与脱敏审计；`state.py`/`feishu.py`/`secret_scan.py`/`publish.py` 实现失败状态、飞书分片推送、密钥扫描、受控路径提交与发布回执；`briefing.yml` 用 15 分钟心跳 + plan/generate/publish 三 job 完成自动发布。为什么：把上一阶段的核心模块变成可运行、可熔断、可审计的自动化。
+- **2026-12-28** — 运行文档 `docs/operations.md`、README 更新；`briefing/sandbox/Dockerfile`、`.dockerignore`、`package.json`/`package-lock.json`（固定 `@anthropic-ai/claude-code@2.1.358`）；`PyYAML` 仅作为开发依赖用于 workflow 策略测试。
 
 ### Changed
 
 - **2026-12-28** — 建立治理基线：默认分支迁移为 `main`，增加 CI、快照 tag 工作流、PR 模板、Dependabot 与仓库规则；移除旧的直推 `main` 周报 workflow，等待新管线切换。为什么：旧的自动化没有校验且给代理 shell/密钥权限，需要先把变更入口和资产生命周期管住。
 - **2026-12-28** — 移除旧版 `scripts/daily-briefing/` 脚本、旧提示词及旧字数测试，内容生成改由新核心模块与新提示词承担；`pytest` 通过 `pyproject.toml` 的 `pythonpath=["."]` 导入 `briefing`。为什么：避免两套计数/提示词口径并存。
+- **2026-12-28** — `tag.yml` 在快照 tag 之外，为报告直推提交新增 `report-weekly-YYYY-MM-DD` / `report-daily-YYYY-MM-DD` 标签；`briefing.yml` 固定所有 Actions SHA、artifact 保留 90 天、生成与发布 job 的 secrets 分离。为什么：发布可追溯、密钥不进入 agent 运行环境。

@@ -1,0 +1,12 @@
+{
+  "name": "daily-news-briefing-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pinned Claude Code runtime for daily-news sandboxed briefing generation",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.358"
+  }
+}

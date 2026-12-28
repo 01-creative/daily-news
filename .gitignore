@@ -7,6 +7,8 @@ node_modules/
 .ruff_cache/
 .tmp/
 .tools/
+out/
+out-raw/
 
 # Secrets / Environment
 .env

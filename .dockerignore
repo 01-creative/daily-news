@@ -1,0 +1,17 @@
+.git
+.github
+.venv
+.tools
+.tmp
+.pytest_cache
+.ruff_cache
+**/__pycache__
+ctf-training
+content
+audit
+docs
+tests
+briefing/sandbox
+briefing/prompts
+*.md
+out

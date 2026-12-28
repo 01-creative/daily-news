@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
+
+import yaml
 
 WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
 USES = re.compile(r"^\s*uses:\s*(\S+)", re.MULTILINE)
@@ -36,3 +39,126 @@ def test_ci_workflow_is_read_only() -> None:
     text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
     assert re.search(r"^permissions:\n  contents: read$", text, re.MULTILINE)
     assert "contents: write" not in text
+
+
+def _load(name: str) -> dict:
+    document = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+    assert isinstance(document, dict)
+    # YAML 1.1 (PyYAML) reads a bare ``on`` key as boolean True.
+    if "on" not in document and True in document:
+        document["on"] = document.pop(True)
+    return document
+
+
+def _all_text(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def test_briefing_workflow_has_heartbeat_dispatch_and_single_flight() -> None:
+    workflow = _load("briefing.yml")
+    trigger = workflow["on"]
+    assert trigger["schedule"] == [{"cron": "*/15 * * * *"}]
+    dispatch = trigger["workflow_dispatch"]["inputs"]
+    assert set(dispatch) == {"dry_run", "force", "publish_date"}
+    assert dispatch["dry_run"]["type"] == "boolean"
+    assert dispatch["force"]["type"] == "boolean"
+    assert workflow["concurrency"] == {"group": "briefing", "cancel-in-progress": False}
+    assert workflow["permissions"] == {"contents": "read", "actions": "read"}
+    assert "contents: write" not in (WORKFLOWS / "briefing.yml").read_text(encoding="utf-8")
+
+
+def test_briefing_jobs_are_ordered_and_dry_run_cannot_publish() -> None:
+    jobs = _load("briefing.yml")["jobs"]
+    assert set(jobs) == {"plan", "generate", "publish"}
+    assert jobs["generate"]["needs"] == "plan"
+    assert set(jobs["publish"]["needs"]) == {"plan", "generate"}
+    assert "always()" in jobs["publish"]["if"]
+    assert "dry_run != 'true'" in jobs["publish"]["if"]
+    assert "action == 'generate'" in jobs["publish"]["if"]
+    assert jobs["generate"]["if"] == "needs.plan.outputs.action == 'generate'"
+    assert jobs["plan"]["outputs"]["plan"] == "${{ steps.plan.outputs.plan_json }}"
+
+
+def test_briefing_secret_boundaries() -> None:
+    jobs = _load("briefing.yml")["jobs"]
+    plan_text = _all_text(jobs["plan"])
+    generate_text = _all_text(jobs["generate"])
+    publish_text = _all_text(jobs["publish"])
+
+    # The plan step reads state with the ephemeral read-only GITHUB_TOKEN.
+    assert "github.token" in plan_text
+    assert "BRIEFING_PUSH_TOKEN" not in plan_text
+    assert "FEISHU_WEBHOOK" not in plan_text
+    assert "ANTHROPIC_AUTH_TOKEN" not in plan_text
+
+    # The generation job gets ONLY the model key; no repo push or Feishu secret.
+    assert "secrets.ANTHROPIC_AUTH_TOKEN" in generate_text
+    assert "BRIEFING_PUSH_TOKEN" not in generate_text
+    assert "FEISHU_WEBHOOK" not in generate_text
+
+    # The publish job gets push/webhook credentials, but never the model key.
+    assert "secrets.BRIEFING_PUSH_TOKEN" in publish_text
+    assert "secrets.FEISHU_WEBHOOK" in publish_text
+    assert "ANTHROPIC_AUTH_TOKEN" not in publish_text
+
+    # Read-only checkouts in plan/generate; publish checkout uses the PAT and
+    # keeps credentials for git push.
+    for job_name in ("plan", "generate"):
+        checkouts = [
+            step
+            for step in jobs[job_name]["steps"]
+            if str(step.get("uses", "")).startswith("actions/checkout@")
+        ]
+        assert len(checkouts) == 1
+        assert checkouts[0]["with"]["persist-credentials"] is False
+        assert "token" not in checkouts[0]["with"]
+
+    publish_checkout = [
+        step
+        for step in jobs["publish"]["steps"]
+        if str(step.get("uses", "")).startswith("actions/checkout@")
+    ]
+    assert len(publish_checkout) == 1
+    assert publish_checkout[0]["with"]["token"] == "${{ secrets.BRIEFING_PUSH_TOKEN }}"
+    assert publish_checkout[0]["with"]["ref"] == "main"
+    assert publish_checkout[0]["with"]["fetch-depth"] == 0
+
+
+def test_briefing_artifacts_and_timeouts() -> None:
+    jobs = _load("briefing.yml")["jobs"]
+    uploads = [
+        step
+        for job in jobs.values()
+        for step in job["steps"]
+        if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+    ]
+    assert len(uploads) == 3
+    assert {step["with"]["name"] for step in uploads} == {
+        "briefing-output",
+        "briefing-raw",
+        "briefing-publish",
+    }
+    assert all(step["with"]["retention-days"] == 90 for step in uploads)
+    raw_upload = next(step for step in uploads if step["with"]["name"] == "briefing-raw")
+    assert raw_upload["if"] == "always()"
+    output_upload = next(step for step in uploads if step["with"]["name"] == "briefing-output")
+    assert output_upload["if"] == "success()"
+    download = [
+        step
+        for step in jobs["publish"]["steps"]
+        if str(step.get("uses", "")).startswith("actions/download-artifact@")
+    ]
+    assert len(download) == 1
+    assert download[0]["with"]["name"] == "briefing-output"
+    assert download[0]["if"] == "needs.generate.result == 'success'"
+    assert jobs["plan"]["timeout-minutes"] == 10
+    assert jobs["generate"]["timeout-minutes"] == 90
+    assert jobs["publish"]["timeout-minutes"] >= 300
+
+
+def test_tag_workflow_creates_snapshot_and_report_tags() -> None:
+    text = (WORKFLOWS / "tag.yml").read_text(encoding="utf-8")
+    assert "snapshot-$(date +%Y.%m.%d)-${GITHUB_RUN_NUMBER}" in text
+    assert "report-weekly-" in text
+    assert "report-daily-" in text
+    assert 'git diff --name-only --diff-filter=A -z "HEAD^" "HEAD"' in text
