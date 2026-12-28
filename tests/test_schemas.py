@@ -22,6 +22,7 @@ VULN_REQUIRED = {
     "title",
     "severity",
     "first_published",
+    "context",
     "what",
     "why",
     "action",
@@ -213,6 +214,7 @@ def test_sources_schema_shape_and_limits() -> None:
 def test_text_limits_match_taskbook_and_every_text_field_is_bounded() -> None:
     expected = {
         "title": 200,
+        "context": 900,
         "what": 1200,
         "why": 800,
         "action": 600,
@@ -256,6 +258,7 @@ def test_text_limits_match_taskbook_and_every_text_field_is_bounded() -> None:
 
     vuln = _item_schema("weekly", "vulnerabilities")["properties"]
     assert vuln["title"]["maxLength"] == 200
+    assert vuln["context"]["maxLength"] == 900
     assert vuln["what"]["maxLength"] == 1200
     assert vuln["why"]["maxLength"] == 800
     assert vuln["action"]["maxLength"] == 600
@@ -270,7 +273,15 @@ def test_text_limits_match_taskbook_and_every_text_field_is_bounded() -> None:
 
 def test_required_text_fields_are_non_blank_while_optional_ones_may_be_empty() -> None:
     vuln = _item_schema("weekly", "vulnerabilities")["properties"]
-    for field in ("title", "first_published", "what", "why", "action", "preconditions"):
+    for field in (
+        "title",
+        "first_published",
+        "context",
+        "what",
+        "why",
+        "action",
+        "preconditions",
+    ):
         assert vuln[field]["minLength"] == 1
         assert vuln[field]["pattern"] == schemas.NONBLANK_PATTERN
     for field in ("status_note", "follow_up_reason"):

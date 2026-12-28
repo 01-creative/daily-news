@@ -590,6 +590,22 @@ def _check_first_published(
 _EMPTY_NOTE_EMPTY_ITEMS = "items 为空时 empty_note 必须是非空说明"
 _EMPTY_NOTE_NONEMPTY_ITEMS = "items 非空时 empty_note 必须为 null 或空字符串"
 
+#: Legacy form labels that must not lead a prose field (the renderer emits no
+#: field labels; a model echoing "是什么：..." would leak the form into the
+#: public report).  Matches at the start of a field or after a line break.
+_FORM_LABEL_PREFIX_RE = re.compile(
+    r"(?:^|[\n。！？.!?；;])[ \t]*(?:#{1,6}[ \t]*|[-*+][ \t]*|\d+[.)][ \t]*)?"
+    r"(?:是什么|为什么重要|现在能做什么|贡献|边界|状态|前提(?:/不受影响)?|"
+    r"发生了什么|跟进|标题|背景/时间线|技术/事件拆解|影响/争议/未知|下一步观察)"
+    r"[ \t]*[：:]",
+    re.MULTILINE,
+)
+
+
+def has_form_label_prefix(text: str) -> bool:
+    """True when rendered prose would contain a legacy fill-in label."""
+    return bool(_FORM_LABEL_PREFIX_RE.search(text))
+
 
 def _unsafe_errors(path: str, text: str) -> list[str]:
     reasons = _unsafe_reasons(text)
@@ -629,6 +645,25 @@ def _check_item(
         if path.startswith(f"{prefix}.sources[") and path.endswith("].url"):
             continue
         errors.extend(_unsafe_errors(path, text))
+
+    # 1b. Prose fields must not begin with a fill-in label ("是什么：" etc.).
+    for field in (
+        "context",
+        "what",
+        "why",
+        "action",
+        "status_note",
+        "preconditions",
+        "follow_up_reason",
+        "contribution",
+        "boundary",
+    ):
+        value = item.get(field)
+        if isinstance(value, str) and has_form_label_prefix(value):
+            errors.append(
+                f"{prefix}.{field}: 正文不得以字段标签开头（如'是什么：'、'为什么重要：'）；"
+                "请写成完整段落"
+            )
 
     # 2. First-published time window (or daily "unknown").
     unknown_first_published = False

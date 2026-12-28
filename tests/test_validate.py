@@ -54,6 +54,7 @@ def vuln_item(**overrides: Any) -> dict[str, Any]:
         "title": "示例漏洞",
         "severity": "high",
         "first_published": "2026-12-22",
+        "context": "示例组件是某个广泛部署的基础设施组件。",
         "what": "漏洞说明",
         "why": "影响重要系统",
         "action": "尽快升级到修复版本",
@@ -1366,8 +1367,8 @@ def test_item_counts_at_limit_pass() -> None:
     ("section_name", "builder", "field"),
     [
         *[("vulnerabilities", vuln_item, field) for field in (
-            "title", "severity", "first_published", "what", "why", "action", "status",
-            "preconditions", "sources",
+            "title", "severity", "first_published", "context", "what", "why", "action",
+            "status", "preconditions", "sources",
         )],
         *[("papers", paper_item, field) for field in (
             "title", "venue", "first_published", "contribution", "why", "sources"
@@ -1411,6 +1412,7 @@ def test_daily_news_ctf_required_fields(field: str) -> None:
         ("status", "fixed", "取值必须是 in_wild / poc / disclosed / disputed / unknown 之一"),
         ("follow_up", "yes", "类型应为 boolean（实际为 string）"),
         ("title", "   ", "不能为空或仅空白"),
+        ("context", "   ", "不能为空或仅空白"),
         ("preconditions", "   ", "不能为空或仅空白"),
     ],
 )
@@ -1502,9 +1504,42 @@ def test_missing_preconditions_fails_via_schema() -> None:
 
 
 @pytest.mark.parametrize(
+    ("section_name", "builder", "field", "value"),
+    [
+        ("vulnerabilities", vuln_item, "what", "是什么：根因与触发条件"),
+        ("vulnerabilities", vuln_item, "context", "为什么重要：这是组件背景"),
+        ("vulnerabilities", vuln_item, "preconditions", "背景句。\n状态：在野利用"),
+        ("vulnerabilities", vuln_item, "preconditions", "前提：仅 1.x 受影响"),
+        ("vulnerabilities", vuln_item, "what", "背景句。是什么：根因"),
+        ("vulnerabilities", vuln_item, "what", "- 是什么：根因"),
+        ("vulnerabilities", vuln_item, "what", "### 为什么重要：影响"),
+        ("vulnerabilities", vuln_item, "follow_up_reason", "跟进：新增在野利用"),
+        ("papers", paper_item, "contribution", "贡献：提出新方法"),
+        ("papers", paper_item, "boundary", "边界：样本有限"),
+        ("incidents", incident_item, "what", "发生了什么：攻击者入侵"),
+    ],
+)
+def test_prose_fields_reject_form_label_prefixes(
+    section_name: str, builder: Any, field: str, value: str
+) -> None:
+    overrides: dict[str, Any] = {field: value}
+    if field == "follow_up_reason":
+        overrides["follow_up"] = True
+    item = builder(**overrides)
+    report = weekly_report(**{section_name: section([item])})
+    result = _validate(report)
+    _assert_section_fails(
+        result,
+        section_name,
+        f"{section_name}[0].{field}: 正文不得以字段标签开头",
+    )
+
+
+@pytest.mark.parametrize(
     ("section_name", "builder", "field", "limit"),
     [
         ("vulnerabilities", vuln_item, "title", 200),
+        ("vulnerabilities", vuln_item, "context", 900),
         ("vulnerabilities", vuln_item, "what", 1200),
         ("vulnerabilities", vuln_item, "why", 800),
         ("vulnerabilities", vuln_item, "action", 600),
@@ -1532,7 +1567,14 @@ def test_text_field_max_lengths(
 def test_text_at_max_length_passes() -> None:
     report = weekly_report(
         vulnerabilities=section(
-            [vuln_item(title="字" * 200, what="字" * 1200, status_note="字" * 300)]
+            [
+                vuln_item(
+                    title="字" * 200,
+                    context="字" * 900,
+                    what="字" * 1200,
+                    status_note="字" * 300,
+                )
+            ]
         ),
         papers=section([paper_item(contribution="字" * 800, boundary="字" * 800)]),
     )

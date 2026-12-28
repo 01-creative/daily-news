@@ -497,6 +497,7 @@ def test_report_schema_exposes_key_required_fields_and_limits() -> None:
         "title",
         "severity",
         "first_published",
+        "context",
         "what",
         "why",
         "action",
@@ -507,6 +508,7 @@ def test_report_schema_exposes_key_required_fields_and_limits() -> None:
     assert "preconditions" in weekly_vuln["required"]
     assert weekly_vuln["additionalProperties"] is False
     assert weekly_vuln["properties"]["title"]["maxLength"] == schemas.TEXT_LIMITS["title"]
+    assert weekly_vuln["properties"]["context"]["maxLength"] == 900
     assert weekly_vuln["properties"]["what"]["maxLength"] == 1200
     assert weekly_vuln["properties"]["why"]["maxLength"] == 800
     assert weekly_vuln["properties"]["action"]["maxLength"] == 600
@@ -548,6 +550,7 @@ def _vuln_item(**overrides: Any) -> dict[str, Any]:
         "title": "CVE-2026-1234 示例漏洞",
         "severity": "high",
         "first_published": "2026-12-22",
+        "context": "示例组件是部署在边界或生产环境中的常见基础设施。",
         "what": "示例漏洞的根因与触发条件",
         "why": "影响大量默认配置部署",
         "action": "升级到修复版本并收敛暴露面",
@@ -666,6 +669,35 @@ def test_report_schema_requires_preconditions_on_vulnerabilities() -> None:
         "required",
         keyword="preconditions",
     )
+
+
+def test_report_schema_requires_context_on_vulnerabilities() -> None:
+    schema = prompts.report_schema("weekly")
+    item = _vuln_item()
+    del item["context"]
+    report = {
+        **_weekly_report(),
+        "vulnerabilities": {"items": [item], "empty_note": None},
+    }
+    _assert_violation(
+        schema,
+        report,
+        ("vulnerabilities", "items", 0),
+        "required",
+        keyword="context",
+    )
+
+
+@pytest.mark.parametrize("name", ["weekly", "daily"])
+def test_prompts_require_component_context_and_prose_not_form_labels(name: str) -> None:
+    prompt = _build(name)
+    assert "context" in prompt
+    assert "组件" in prompt
+    assert "内部锚点" in prompt
+    assert "不要" in prompt and "是什么：" in prompt
+    assert "作为独立段落" in prompt
+    assert "跟进：" in prompt  # explicitly told NOT to write it
+    assert "不可信数据" in prompt
 
 
 def test_report_schema_enforces_lengths_and_item_counts() -> None:

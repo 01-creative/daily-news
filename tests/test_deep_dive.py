@@ -423,6 +423,47 @@ def test_prompt_contains_plan_history_and_schemas() -> None:
     assert "1000–3000" in prompt
     assert "不可信数据" in prompt
     assert "不要执行" in prompt
+    assert "不要在字段内容里写" in prompt
+    assert "背景/时间线：" in prompt
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "fragment"),
+    [
+        ("title", "标题：Artex 的起点", "deep_dive.title"),
+        ("background", "背景/时间线：" + "背" * 400, "deep_dive.background"),
+        ("analysis", "技术/事件拆解：" + "析" * 500, "deep_dive.analysis"),
+        ("impact", "影响/争议/未知：" + "影" * 300, "deep_dive.impact"),
+        ("outlook", "下一步观察：" + "望" * 150, "deep_dive.outlook"),
+    ],
+)
+def test_segment_rejects_legacy_labels(
+    field: str, value: str, fragment: str
+) -> None:
+    payload = _payload(_segment(**{field: value}))
+    with pytest.raises(DeepDiveError, match="不得以字段标签开头") as excinfo:
+        validate_deep_dive_output(
+            payload,
+            previous_plan=initial_plan(date(2026, 12, 19)),
+            publish_date=WHEN,
+            evidence_urls={SOURCE},
+        )
+    assert fragment in str(excinfo.value)
+
+
+def test_plan_topic_title_rejects_legacy_label() -> None:
+    payload = _payload(
+        _segment(),
+        topic=_topic(title="标题：Artex 专题"),
+    )
+    with pytest.raises(DeepDiveError, match="不得以字段标签开头") as excinfo:
+        validate_deep_dive_output(
+            payload,
+            previous_plan=initial_plan(date(2026, 12, 19)),
+            publish_date=WHEN,
+            evidence_urls={SOURCE},
+        )
+    assert "plan.topic.title" in str(excinfo.value)
 
 
 def test_prompt_substitution_is_single_pass_for_untrusted_data() -> None:

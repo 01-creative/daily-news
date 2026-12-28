@@ -1,4 +1,4 @@
-"""Rendering tests for ``briefing.render`` (deterministic Markdown from archived state)."""
+"""Rendering tests for ``briefing.render`` (deterministic prose Markdown from archived state)."""
 
 from __future__ import annotations
 
@@ -9,8 +9,10 @@ import pytest
 from briefing.render import (
     DEEP_DIVE_HEADING,
     FOOTER_DIVIDER,
+    FOOTER_TEXT,
     SEVERITY_LABELS,
     STATUS_LABELS,
+    STATUS_SENTENCES,
     render_deep_dive,
     render_report,
 )
@@ -26,12 +28,36 @@ DAILY_WINDOW = {
 FOOTER = "━━━━━━━━━━━━━━━━━━━━\nPowered by Claude Code | 自动生成"
 PLACEHOLDER = "（本期未通过校验，暂缺）"
 
+#: Fill-in-the-blank labels that must never appear in rendered prose.
+FORBIDDEN_LABELS = (
+    "是什么：",
+    "为什么重要：",
+    "现在能做什么：",
+    "状态：",
+    "前提/不受影响：",
+    "贡献：",
+    "边界：",
+    "发生了什么：",
+    "跟进：",
+    "标题：",
+    "背景/时间线：",
+    "技术/事件拆解：",
+    "影响/争议/未知：",
+    "下一步观察：",
+)
+
+
+def _assert_no_labels(text: str) -> None:
+    for label in FORBIDDEN_LABELS:
+        assert label not in text, f"fill-in label leaked: {label}"
+
 
 def vuln(**overrides: Any) -> dict[str, Any]:
     item: dict[str, Any] = {
         "title": "示例漏洞",
         "severity": "high",
         "first_published": "2026-12-21",
+        "context": "受影响的组件是示例网关，用于统一接入外部流量。",
         "what": "这是漏洞说明。",
         "why": "影响面大。",
         "action": "尽快升级。",
@@ -93,15 +119,16 @@ EXPECTED_DEEP_DIVE_BLOCK = (
     "━━━━ 长篇解读 ━━━━\n"
     "\n"
     "【连载 2/3】示例专题\n"
-    "标题：示例长篇解读\n"
     "\n"
-    "背景/时间线：背景与时间线内容。\n"
+    "示例长篇解读\n"
     "\n"
-    "技术/事件拆解：技术/事件拆解内容。\n"
+    "背景与时间线内容。\n"
     "\n"
-    "影响/争议/未知：影响与争议内容。\n"
+    "技术/事件拆解内容。\n"
     "\n"
-    "下一步观察：下一步观察内容。\n"
+    "影响与争议内容。\n"
+    "\n"
+    "下一步观察内容。\n"
     "\n"
     "→ https://example.com/deep-1\n"
     "→ https://example.com/deep-2\n"
@@ -196,29 +223,44 @@ def test_weekly_golden_output() -> None:
         "━━━━ 一、重大漏洞 ━━━━\n"
         "\n"
         "【严重】CVE-2026-10001 / CNVD-2026-20002 — 示例漏洞\n"
-        "是什么：这是漏洞说明。\n"
-        "为什么重要：影响面大。\n"
-        "现在能做什么：尽快升级。\n"
-        "状态：已发现在野利用（仅针对特定版本）\n"
-        "前提/不受影响：仅 1.x 版本受影响。\n"
-        "跟进：上期已报道，本期有更新\n"
+        "\n"
+        "受影响的组件是示例网关，用于统一接入外部流量。\n"
+        "\n"
+        "这是漏洞说明。\n"
+        "\n"
+        "影响面大。\n"
+        "\n"
+        "尽快升级。\n"
+        "\n"
+        "该漏洞已发现在野利用。仅针对特定版本 仅 1.x 版本受影响。\n"
+        "\n"
+        "上期已报道，本期有更新\n"
+        "\n"
         "→ https://example.com/vuln-1\n"
         "→ https://example.com/vuln-2\n"
         "\n"
         "━━━━ 二、学术进展 ━━━━\n"
         "\n"
         "示例论文（USENIX Security 2026，2026-12-22）\n"
-        "贡献：提出新方法。\n"
-        "为什么重要：揭示新风险。\n"
-        "边界：仅限模拟环境。\n"
-        "跟进：续报\n"
+        "\n"
+        "提出新方法。\n"
+        "\n"
+        "揭示新风险。\n"
+        "\n"
+        "仅限模拟环境。\n"
+        "\n"
+        "续报\n"
+        "\n"
         "→ https://example.com/paper-1\n"
         "\n"
         "━━━━ 三、安全事件 ━━━━\n"
         "\n"
         "示例事件\n"
-        "发生了什么：某公司遭攻击。\n"
-        "为什么重要：影响大量用户。\n"
+        "\n"
+        "某公司遭攻击。\n"
+        "\n"
+        "影响大量用户。\n"
+        "\n"
         "→ https://example.com/incident-1\n"
         "\n"
         "━━━━ 本周判断 ━━━━\n"
@@ -230,6 +272,8 @@ def test_weekly_golden_output() -> None:
     )
     output = render_report(state)
     assert output == expected
+    _assert_no_labels(output)
+    assert "\n\n\n" not in output
     # Fields that are deliberately not expanded.
     assert "follow_up" not in output
     assert "EDUSRC" not in output  # weekly tags are not rendered
@@ -265,8 +309,8 @@ def test_daily_golden_output_with_summary_and_extended() -> None:
                 "items": [
                     incident(
                         title="示例资讯",
-                        what="发生了什么。",
-                        why="为什么重要。",
+                        what="某平台出现大规模凭据泄露。",
+                        why="影响大量用户。",
                         kind="news",
                         follow_up=True,
                         follow_up_reason="上期已报道",
@@ -292,12 +336,19 @@ def test_daily_golden_output_with_summary_and_extended() -> None:
         "━━━━ 漏洞情报 ━━━━\n"
         "\n"
         "【高危·EDUSRC·KEV】CVE-2026-10001 / CNVD-2026-20002 — 示例漏洞\n"
-        "是什么：这是漏洞说明。\n"
-        "为什么重要：影响面大。\n"
-        "现在能做什么：尽快升级。\n"
-        "状态：PoC 已公开\n"
-        "前提/不受影响：无特殊前提。\n"
-        "跟进：上期已报道，本期有补充\n"
+        "\n"
+        "受影响的组件是示例网关，用于统一接入外部流量。\n"
+        "\n"
+        "这是漏洞说明。\n"
+        "\n"
+        "影响面大。\n"
+        "\n"
+        "尽快升级。\n"
+        "\n"
+        "该漏洞已有公开 PoC，但尚未确认在野利用。无特殊前提。\n"
+        "\n"
+        "上期已报道，本期有补充\n"
+        "\n"
         "→ https://example.com/vuln-1\n"
         "\n"
         "━━━━ 学术论文 ━━━━\n"
@@ -307,14 +358,21 @@ def test_daily_golden_output_with_summary_and_extended() -> None:
         "━━━━ 安全资讯 & CTF ━━━━\n"
         "\n"
         "📰 示例资讯\n"
-        "发生了什么：发生了什么。\n"
-        "为什么重要：为什么重要。\n"
-        "跟进：上期已报道\n"
+        "\n"
+        "某平台出现大规模凭据泄露。\n"
+        "\n"
+        "影响大量用户。\n"
+        "\n"
+        "上期已报道\n"
+        "\n"
         "→ https://example.com/incident-1\n"
         "\n"
         "🏁 示例 CTF\n"
-        "发生了什么：CTF 发生了什么。\n"
-        "为什么重要：CTF 为什么重要。\n"
+        "\n"
+        "CTF 发生了什么。\n"
+        "\n"
+        "CTF 为什么重要。\n"
+        "\n"
         "→ https://example.com/incident-2\n"
         "\n"
         "━━━━━━━━━━━━━━━━━━━━\n"
@@ -322,14 +380,18 @@ def test_daily_golden_output_with_summary_and_extended() -> None:
     )
     output = render_report(state)
     assert output == expected
+    _assert_no_labels(output)
+    assert "\n\n\n" not in output
     assert "学习点" not in output
     assert "follow_up" not in output
     assert "2026-12-21" not in output  # daily vulnerability first_published is not rendered
 
 
 def test_footer_constants_match_taskbook() -> None:
-    assert FOOTER == "━━━━━━━━━━━━━━━━━━━━\nPowered by Claude Code | 自动生成"
-    assert len("━━━━━━━━━━━━━━━━━━━━") == 20
+    assert FOOTER_DIVIDER == "━━━━━━━━━━━━━━━━━━━━"
+    assert FOOTER_TEXT == "Powered by Claude Code | 自动生成"
+    assert f"{FOOTER_DIVIDER}\n{FOOTER_TEXT}" == FOOTER
+    assert len(FOOTER_DIVIDER) == 20
 
 
 # ---------------------------------------------------------------------------
@@ -385,7 +447,7 @@ def test_daily_extended_true_without_summary() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_legend_mappings_match_spec() -> None:
+def test_constant_mappings_match_spec() -> None:
     assert SEVERITY_LABELS == {
         "critical": "严重",
         "high": "高危",
@@ -393,6 +455,14 @@ def test_legend_mappings_match_spec() -> None:
         "low": "低危",
         "unknown": "未分级",
     }
+    assert STATUS_SENTENCES == {
+        "in_wild": "该漏洞已发现在野利用。",
+        "poc": "该漏洞已有公开 PoC，但尚未确认在野利用。",
+        "disclosed": "目前仅有披露与补丁，尚未见公开利用。",
+        "disputed": "该漏洞的影响或定级存在争议。",
+        "unknown": "该漏洞的利用状态尚不明确。",
+    }
+    # Retained for API compatibility; prose rendering no longer emits these labels.
     assert STATUS_LABELS == {
         "in_wild": "已发现在野利用",
         "poc": "PoC 已公开",
@@ -415,24 +485,80 @@ def test_legend_mappings_match_spec() -> None:
 def test_severity_labels_render(severity: str, label: str) -> None:
     state = archived_weekly()
     state["sections"]["vulnerabilities"]["items"] = [vuln(severity=severity)]
-    assert f"【{label}】示例漏洞" in render_report(state)
+    assert f"\n【{label}】示例漏洞\n" in render_report(state)
 
 
 @pytest.mark.parametrize(
-    ("status", "label"),
+    ("status", "sentence"),
     [
-        ("in_wild", "已发现在野利用"),
-        ("poc", "PoC 已公开"),
-        ("disclosed", "仅披露/已修复"),
-        ("disputed", "有争议"),
-        ("unknown", "状态未明"),
+        ("in_wild", "该漏洞已发现在野利用。"),
+        ("poc", "该漏洞已有公开 PoC，但尚未确认在野利用。"),
+        ("disclosed", "目前仅有披露与补丁，尚未见公开利用。"),
+        ("disputed", "该漏洞的影响或定级存在争议。"),
+        ("unknown", "该漏洞的利用状态尚不明确。"),
     ],
 )
-def test_status_labels_render(status: str, label: str) -> None:
+def test_status_sentences_render(status: str, sentence: str) -> None:
     state = archived_weekly()
     state["sections"]["vulnerabilities"]["items"] = [vuln(status=status)]
     output = render_report(state)
-    assert f"\n状态：{label}\n" in output
+    assert f"\n{sentence}无特殊前提。\n" in output
+    _assert_no_labels(output)
+
+
+def test_unexpected_status_falls_back_to_natural_sentence() -> None:
+    state = archived_weekly()
+    state["sections"]["vulnerabilities"]["items"] = [vuln(status="with_patch")]
+    output = render_report(state)
+    assert "\n该漏洞的利用状态为 with_patch。无特殊前提。\n" in output
+    _assert_no_labels(output)
+
+
+@pytest.mark.parametrize(
+    ("note", "separator"),
+    [
+        ("仅针对特定版本", " "),
+        ("仅针对特定版本。", ""),
+        ("仅针对特定版本！", ""),
+        ("仅针对特定版本？", ""),
+        ("Only 1.x.", ""),
+        ("Only 1.x!", ""),
+        ("Only 1.x?", ""),
+        ("仅针对特定版本；", ""),
+        ("Only 1.x;", ""),
+    ],
+)
+def test_status_note_and_preconditions_are_joined_as_sentences(
+    note: str, separator: str
+) -> None:
+    state = archived_weekly()
+    state["sections"]["vulnerabilities"]["items"] = [
+        vuln(status="in_wild", status_note=note, preconditions="仅 1.x 版本受影响。")
+    ]
+    output = render_report(state)
+    expected = f"该漏洞已发现在野利用。{note}{separator}仅 1.x 版本受影响。"
+    assert f"\n{expected}\n" in output
+
+
+def test_status_paragraph_preserves_field_text_unchanged() -> None:
+    state = archived_weekly()
+    state["sections"]["vulnerabilities"]["items"] = [
+        vuln(status_note=" 仅特定版本", preconditions="仅 1.x 版本受影响。 ")
+    ]
+    output = render_report(state)
+    expected = "该漏洞已发现在野利用。 仅特定版本 仅 1.x 版本受影响。 "
+    assert f"\n{expected}\n" in output
+
+
+@pytest.mark.parametrize("status_note", [None, "", "   "])
+def test_empty_status_note_is_omitted(status_note: object) -> None:
+    state = archived_weekly()
+    state["sections"]["vulnerabilities"]["items"] = [
+        vuln(status="poc", status_note=status_note)
+    ]
+    output = render_report(state)
+    assert "\n该漏洞已有公开 PoC，但尚未确认在野利用。无特殊前提。\n" in output
+    assert "状态：" not in output
 
 
 def test_daily_tags_variants() -> None:
@@ -448,6 +574,72 @@ def test_daily_tags_variants() -> None:
     assert "【中危·EDUSRC·CNVD】多标签" in output
     assert "【低危】空标签" in output
     assert "【未分级】无标签" in output
+
+
+# ---------------------------------------------------------------------------
+# context (new component-background paragraph)
+# ---------------------------------------------------------------------------
+
+
+def test_context_renders_as_first_paragraph_before_what() -> None:
+    state = archived_weekly()
+    state["sections"]["vulnerabilities"]["items"] = [
+        vuln(
+            context="示例组件是媒体资产管理服务器，常用于影视后期团队。",
+            what="漏洞根因在认证缺失。",
+        )
+    ]
+    output = render_report(state)
+    block = (
+        "【高危】示例漏洞\n"
+        "\n"
+        "示例组件是媒体资产管理服务器，常用于影视后期团队。\n"
+        "\n"
+        "漏洞根因在认证缺失。\n"
+        "\n"
+        "影响面大。\n"
+        "\n"
+        "尽快升级。\n"
+        "\n"
+        "该漏洞已发现在野利用。无特殊前提。\n"
+        "\n"
+        "→ https://example.com/vuln-1\n"
+    )
+    assert block in output
+    _assert_no_labels(output)
+
+
+def test_legacy_archive_without_context_still_renders() -> None:
+    block = (
+        "【高危】示例漏洞\n"
+        "\n"
+        "这是漏洞说明。\n"
+        "\n"
+        "影响面大。\n"
+        "\n"
+        "尽快升级。\n"
+        "\n"
+        "该漏洞已发现在野利用。无特殊前提。\n"
+        "\n"
+        "→ https://example.com/vuln-1\n"
+    )
+    for factory in (archived_weekly, archived_daily):
+        legacy = vuln()
+        del legacy["context"]
+        state = factory()
+        state["sections"]["vulnerabilities"]["items"] = [legacy]
+        output = render_report(state)
+        assert block in output
+        assert "\n\n\n" not in output
+
+
+@pytest.mark.parametrize("context", [None, "", "   "])
+def test_blank_context_is_omitted(context: object) -> None:
+    state = archived_weekly()
+    state["sections"]["vulnerabilities"]["items"] = [vuln(context=context)]
+    output = render_report(state)
+    assert "【高危】示例漏洞\n\n这是漏洞说明。\n" in output
+    assert "\n\n\n" not in output
 
 
 # ---------------------------------------------------------------------------
@@ -529,21 +721,23 @@ def test_cve_ids_prefix_combines_with_daily_tags() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_follow_up_reason_is_visible_for_vulnerability_between_preconditions_and_sources() -> None:
+def test_follow_up_reason_is_own_unlabeled_paragraph_for_vulnerability() -> None:
     state = archived_weekly()
     state["sections"]["vulnerabilities"]["items"] = [
         vuln(follow_up=True, follow_up_reason="上期已报道。")
     ]
     output = render_report(state)
     assert (
-        "\n状态：已发现在野利用\n"
-        "前提/不受影响：无特殊前提。\n"
-        "跟进：上期已报道。\n"
+        "\n该漏洞已发现在野利用。无特殊前提。\n"
+        "\n"
+        "上期已报道。\n"
+        "\n"
         "→ https://example.com/vuln-1\n"
     ) in output
+    _assert_no_labels(output)
 
 
-def test_follow_up_reason_is_visible_for_paper_after_boundary_or_why() -> None:
+def test_follow_up_reason_is_own_unlabeled_paragraph_for_paper() -> None:
     state = archived_weekly()
     state["sections"]["papers"]["items"] = [
         paper(follow_up=True, follow_up_reason="续报"),
@@ -555,23 +749,37 @@ def test_follow_up_reason_is_visible_for_paper_after_boundary_or_why() -> None:
         ),
     ]
     output = render_report(state)
-    assert "\n为什么重要：揭示新风险。\n跟进：续报\n→ https://example.com/paper-1\n" in output
     assert (
-        "\n边界：仅限模拟环境。\n跟进：继续跟踪\n→ https://example.com/paper-1\n"
+        "\n揭示新风险。\n"
+        "\n"
+        "续报\n"
+        "\n"
+        "→ https://example.com/paper-1\n"
     ) in output
+    assert (
+        "\n仅限模拟环境。\n"
+        "\n"
+        "继续跟踪\n"
+        "\n"
+        "→ https://example.com/paper-1\n"
+    ) in output
+    _assert_no_labels(output)
 
 
-def test_follow_up_reason_is_visible_for_incident_after_why() -> None:
+def test_follow_up_reason_is_own_unlabeled_paragraph_for_incident() -> None:
     state = archived_daily()
     state["sections"]["news_ctf"]["items"] = [
         incident(kind="news", follow_up=True, follow_up_reason="上期已报道")
     ]
     output = render_report(state)
     assert (
-        "\n为什么重要：影响大量用户。\n"
-        "跟进：上期已报道\n"
+        "\n影响大量用户。\n"
+        "\n"
+        "上期已报道\n"
+        "\n"
         "→ https://example.com/incident-1\n"
     ) in output
+    _assert_no_labels(output)
 
 
 @pytest.mark.parametrize(
@@ -593,6 +801,8 @@ def test_follow_up_reason_is_not_rendered_without_true_and_non_blank_reason(
     output = render_report(state)
     assert "跟进：" not in output
     assert "不应出现" not in output
+    assert "\n\n\n" not in output
+    _assert_no_labels(output)
 
 
 # ---------------------------------------------------------------------------
@@ -639,19 +849,8 @@ def test_paper_unknown_first_published_shows_unconfirmed_time() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Optional fields
+# Optional fields and verbatim text
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("status_note", [None, ""])
-def test_empty_status_note_is_omitted(status_note: object) -> None:
-    state = archived_weekly()
-    state["sections"]["vulnerabilities"]["items"] = [
-        vuln(status="poc", status_note=status_note)
-    ]
-    output = render_report(state)
-    assert "\n状态：PoC 已公开\n" in output
-    assert "状态：PoC 已公开（" not in output
 
 
 def test_optional_fields_do_not_emit_labels_when_absent() -> None:
@@ -659,9 +858,19 @@ def test_optional_fields_do_not_emit_labels_when_absent() -> None:
     state["sections"]["vulnerabilities"]["items"] = [vuln(status="disclosed")]
     state["sections"]["papers"]["items"] = [paper()]
     output = render_report(state)
-    assert "前提/不受影响：无特殊前提。" in output
+    assert "\n目前仅有披露与补丁，尚未见公开利用。无特殊前提。\n" in output
+    assert "\n提出新方法。\n\n揭示新风险。\n\n→ https://example.com/paper-1\n" in output
     assert "边界：" not in output
-    assert "\n状态：仅披露/已修复\n" in output
+    _assert_no_labels(output)
+
+
+@pytest.mark.parametrize("boundary", [None, "", "   "])
+def test_blank_boundary_is_omitted(boundary: object) -> None:
+    state = archived_weekly()
+    state["sections"]["papers"]["items"] = [paper(boundary=boundary)]
+    output = render_report(state)
+    assert "\n揭示新风险。\n\n→ https://example.com/paper-1\n" in output
+    assert "\n\n\n" not in output
 
 
 def test_text_fields_are_emitted_verbatim_without_escaping() -> None:
@@ -672,7 +881,7 @@ def test_text_fields_are_emitted_verbatim_without_escaping() -> None:
     ]
     output = render_report(state)
     assert "【高危】标题 *原样*\n" in output
-    assert f"是什么：{raw}\n" in output
+    assert f"\n\n{raw}\n\n" in output
     assert "\\*" not in output
     assert "&lt;" not in output
 
@@ -775,6 +984,107 @@ def test_deep_dive_is_reserved_and_ignored() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Prose structure: paragraphs, separators, no fill-in labels
+# ---------------------------------------------------------------------------
+
+
+def test_each_item_title_is_followed_by_one_blank_line_before_prose() -> None:
+    output = render_report(archived_weekly())
+    assert "【高危】示例漏洞\n\n受影响的组件是示例网关，用于统一接入外部流量。\n" in output
+    assert (
+        "示例论文（USENIX Security 2026，2026-12-22）\n\n提出新方法。\n\n揭示新风险。\n"
+    ) in output
+    assert "示例事件\n\n某公司遭攻击。\n\n影响大量用户。\n" in output
+    block = render_deep_dive(deep_dive())
+    assert (
+        "【连载 2/3】示例专题\n\n示例长篇解读\n\n背景与时间线内容。\n" in block
+    )
+
+
+def test_output_has_no_fill_in_labels_across_item_types_and_deep_dive() -> None:
+    reasons = (
+        "上期报道后新增在野利用证据。",
+        "上期报道后补充了复现实验。",
+        "上期报道后确认了影响范围。",
+    )
+    weekly = archived_weekly(
+        sections={
+            "vulnerabilities": {
+                "status": "ok",
+                "items": [
+                    vuln(
+                        status="disputed",
+                        status_note="厂商与研究者对定级有分歧。",
+                        follow_up=True,
+                        follow_up_reason=reasons[0],
+                    )
+                ],
+                "empty_note": None,
+            },
+            "papers": {
+                "status": "ok",
+                "items": [
+                    paper(
+                        boundary="仅限模拟环境。",
+                        follow_up=True,
+                        follow_up_reason=reasons[1],
+                    )
+                ],
+                "empty_note": None,
+            },
+            "incidents": {
+                "status": "ok",
+                "items": [incident(follow_up=True, follow_up_reason=reasons[2])],
+                "empty_note": None,
+            },
+            "judgment": {"status": "ok", "text": "本周判断。"},
+        },
+        deep_dive=deep_dive(),
+    )
+    output = render_report(weekly)
+    _assert_no_labels(output)
+    assert "\n\n\n" not in output
+    for reason in reasons:
+        assert f"\n\n{reason}\n\n" in output
+    assert (
+        "\n该漏洞的影响或定级存在争议。厂商与研究者对定级有分歧。无特殊前提。\n"
+        in output
+    )
+
+    daily = archived_daily(
+        sections={
+            "vulnerabilities": {
+                "status": "ok",
+                "items": [
+                    vuln(follow_up=True, follow_up_reason="上期报道后新增细节。")
+                ],
+                "empty_note": None,
+            },
+            "papers": {
+                "status": "ok",
+                "items": [paper(boundary="仅限模拟环境。")],
+                "empty_note": None,
+            },
+            "news_ctf": {
+                "status": "ok",
+                "items": [
+                    incident(
+                        kind="news",
+                        follow_up=True,
+                        follow_up_reason="上期报道后新增确认。",
+                    ),
+                    incident(title="示例 CTF", kind="ctf"),
+                ],
+                "empty_note": None,
+            },
+        }
+    )
+    daily_output = render_report(daily)
+    _assert_no_labels(daily_output)
+    assert "\n\n\n" not in daily_output
+
+
+# ---------------------------------------------------------------------------
 # Deep dive (experimental weekly long-form segment)
 # ---------------------------------------------------------------------------
 
@@ -784,6 +1094,8 @@ def test_render_deep_dive_golden_block() -> None:
     assert block == EXPECTED_DEEP_DIVE_BLOCK
     assert block.startswith(f"━━━━ {DEEP_DIVE_HEADING} ━━━━\n\n")
     assert block.count("━━━━━━━━━━━━━━━━━━━━") == 0
+    assert "\n\n\n" not in block
+    _assert_no_labels(block)
     assert "deep_dive" not in block
     assert "topic-2026-12-26-01" not in block  # topic_id is archived, not rendered
     assert "来源一" not in block  # source titles are not rendered
@@ -869,7 +1181,7 @@ def test_deep_dive_multiple_sources_render_one_per_line_without_titles() -> None
         )
     )
     assert block.endswith(
-        "下一步观察：下一步观察内容。\n"
+        "下一步观察内容。\n"
         "\n"
         "→ https://example.com/deep-1\n"
         "→ https://example.com/deep-2\n"
@@ -890,12 +1202,13 @@ def test_deep_dive_text_is_stripped_and_otherwise_verbatim() -> None:
         )
     )
     assert "【连载 2/3】专题 *原样*\n" in block
-    assert "标题：标题 *原样*\n" in block
+    assert "\n\n标题 *原样*\n\n" in block
     # Only surrounding whitespace is stripped; internal blank lines and Markdown stay intact.
-    assert f"背景/时间线：{raw}\n\n第二段。\n" in block
+    assert f"\n\n{raw}\n\n第二段。\n\n" in block
     assert "\\*" not in block
     assert "&lt;" not in block
     assert " 标题" not in block
+    _assert_no_labels(block)
 
 
 def test_render_deep_dive_rejects_non_published_or_non_mapping() -> None:
@@ -980,7 +1293,8 @@ def test_item_order_and_blank_line_separation() -> None:
     ]
     output = render_report(state)
     assert output.index("【高危】第一条") < output.index("【高危】第二条")
-    assert "\n\n【高危】第二条\n" in output
+    assert "→ https://example.com/vuln-1\n\n【高危】第二条\n" in output
+    assert "\n\n\n" not in output
 
 
 def test_output_ends_with_exact_footer_and_single_trailing_newline() -> None:
