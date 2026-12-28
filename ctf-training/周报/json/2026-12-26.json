@@ -1,0 +1,228 @@
+{
+  "deep_dive": null,
+  "generated_at": "2026-12-28T15:07:36.293706+00:00",
+  "publish_date": "2026-12-26",
+  "report_type": "weekly",
+  "schema_version": 1,
+  "sections": {
+    "incidents": {
+      "empty_note": null,
+      "items": [
+        {
+          "first_published": "2026-12-22",
+          "sources": [
+            {
+              "title": "Beazley Security advisory BSL-A1275",
+              "url": "https://labs.beazley.security/advisories/BSL-A1275"
+            },
+            {
+              "title": "ThaiCERT: Ivanti suspends ITSM cloud services",
+              "url": "https://www.thaicert.or.th/en/2026/12/23/ivanti-temporarily-suspends-all-itsm-cloud-services-after-detecting-ai-assisted-cyberattack/"
+            },
+            {
+              "title": "Expel: Ivanti ITSM incident analysis",
+              "url": "https://expel.com/blog/ivanti-itsm-incident-entra-app-access/"
+            }
+          ],
+          "title": "Ivanti 云 ITSM 全球停服，客户集成密钥暴露并被用于 Entra 登录",
+          "what": "Ivanti 12 月 17 日在华盛顿云环境发现可疑活动，12 月 21 日暂停全球所有云托管 ITSM 环境，12 月 22 日要求所有商业 ITSM 客户把共享给平台的凭据视为已泄露。攻击者访问了存放客户集成密钥的数据库，涉及约 30 类凭据：Exchange/Graph 应用密钥、Gmail 服务账号私钥、Teams bot 密钥、Entra/OIDC/SAML 密钥与证书、LDAP/AD 绑定口令，以及 GitHub、Jira、Salesforce 等连接器令牌。微软将活动追踪为 Storm-3429：用应用凭据做无用户、无 MFA 的 service principal 登录，在邮箱中搜索 password、secret、vpn、api key 等词，并尝试给其他应用添加密钥和证书持久化（多数因权限不足失败）。Ivanti 认为未使用零日，攻击滥用合法功能并借助 ARTEX 等 AI 自动化工具；本地部署 ITSM 未报告受影响。",
+          "why": "本周影响面最大的事件：泄露的是客户放在 Ivanti 云上的“通往其他系统”的密钥，而非 Ivanti 自己的数据，意味着所有曾把密钥存进云 ITSM 的客户都要同时更换邮件、身份、代码托管和数据库凭据。应用凭据登录不产生用户登录日志和 MFA 告警，以用户为中心的检测会失明；攻击者自加的密钥在原密钥轮换后仍有效。"
+        },
+        {
+          "first_published": "2026-12-21",
+          "sources": [
+            {
+              "title": "W3C: Security incident of 19–20 December 2026",
+              "url": "https://www.w3.org/blog/2026/security-incident-of-19-20-december-2026/"
+            },
+            {
+              "title": "The Hacker News: W3C breach via HTML validator",
+              "url": "https://thehackernews.com/2026/12/hacker-breaches-w3c-via-critical-html.html?m=1"
+            },
+            {
+              "title": "BleepingComputer: W3C resets all account passwords",
+              "url": "https://www.bleepingcomputer.com/news/security/w3c-resets-all-account-passwords-after-hackers-breach-its-systems/"
+            }
+          ],
+          "title": "W3C 遭入侵约 32 小时：Nu HTML Checker 被用于远程代码执行，成员密码哈希与内部邮件外泄",
+          "what": "W3C 12 月 21 日披露，攻击者 12 月 19–20 日利用公开的 Nu HTML Checker（GHSA-h42g-x9f9-rgvr，CVSS 9.8，无 CVE）在服务器上执行命令，再用沿途找到的 SSH 密钥和系统口令横向移动，活动持续约 32 小时。入口是校验器接受任意 schema 或预设 URL（包括内联数据 URL）并交给内置 Saxon 9.1 编译，恶意 Schematron 可调用 Java 扩展函数执行命令；Maven 版使用 Saxon-HE 只能读文件，vnu.jar、npm 包和 Docker 镜像可 RCE。W3C 称被访问的包括账户密码哈希、成员与参与者数据库、员工和董事会邮箱、内部文档与支持工单、源代码和服务器间凭据；已重置全部 W3C 账户密码、吊销密钥和令牌，并下线 HTML 校验器等多个校验服务。被盗邮件中被搜索支付、银行和加密货币关键词，动机疑似牟利。",
+          "why": "W3C 是 Web 标准的制定者，成员名单、董事会材料和未发布文档的泄露会影响标准进程中的各方；密码哈希可离线破解，员工邮箱和服务器凭据则是进一步钓鱼与横向移动的跳板。更值得警惕的是入口：一个面向公众、日常使用的在线校验工具，仅因接受用户提供的 schema 就变成内网入口；所有对外提供校验、转换、渲染的服务都应重新审视其模板或插件执行面。"
+        }
+      ],
+      "status": "ok"
+    },
+    "judgment": {
+      "status": "ok",
+      "text": "本周的主线是合法功能与可信管道被反向利用：W3C 被自己的公开校验器打穿，Ivanti 客户则把通往邮件和身份的密钥集中托管在云 ITSM 上。漏洞侧，Apple 的移动端零日仍只针对特定个人，MongoDB Ops Manager 与 Grafana 则说明默认开启的便利功能和只读角色足以通向管理员接管或代码执行。接下来盯：Ivanti 恢复服务时客户是否完成全面轮换并清除攻击者自加的 Entra 凭据；Apple 与 CatDV 的 KEV 处置期限分别落在 12 月 25 日和 26 日，未打补丁的暴露实例；以及 Grafana 13.1 以上是否出现实际利用。"
+    },
+    "papers": {
+      "empty_note": null,
+      "items": [
+        {
+          "boundary": "arXiv 预印本，未经同行评审；实验集中在三类载体配对和一个留出模型，未覆盖真实生产平台的大规模部署，也未给出系统性防御；50.8% 是受控基准下的成功率。",
+          "contribution": "作者指出可插拔 LLM Agent 框架中的技能（skills）、记忆（memory）与 MCP 工具三类载体之间可组合出单载体检测看不到的攻击：两个分别通过审查的组件在同一任务中合起来会越过安全边界。他们提出 CrossCraft 自动化红队框架，把一个目标违规拆成互补片段并嵌入两个载体，再用累积的验证反馈迭代。在留出模型上，三类载体配对的成功率 50.8%，两个组件都绕过了各自载体最先进的检测器，而原任务完成度仅下降 2.8 个百分点。",
+          "first_published": "2026-12-24",
+          "sources": [
+            {
+              "title": "Cross-Carrier Composition Attacks",
+              "url": "https://arxiv.org/abs/2612.41397"
+            }
+          ],
+          "title": "Cross-Carrier Composition Attacks: A Novel Attack Surface in Pluggable LLM Agent Harnesses",
+          "venue": "arXiv 预印本（cs.CR，未经同行评审）",
+          "why": "现有 Agent 安全评测和防御大多按单一载体（只看 skill 或只看 MCP 工具）做检测，这篇说明“组合”本身就是攻击面。对有插件市场、跨团队共享技能与记忆的 Agent 平台，安全审核需要检查组件对之间的交互，而不是逐个签名。"
+        },
+        {
+          "boundary": "预印本，未经同行评审；案例限定在退款类 Agent 间商务和三个开放权重裁判，未验证闭源前沿模型或真实交易系统；攻击依赖攻击者能影响多轮对话内容。",
+          "contribution": "针对跨组织 Agent 之间由 LLM 裁判批准退款等动作的场景，提出“记录锚定声明”攻击：声明引用真实存在的记录，只在某一个细节上撒谎（如把已过期的批准说成仍有效）。在三个开放权重裁判的 Agent 间商务案例中，即使较稳健的裁判也批准了这类请求，最高达 96%；防护模型没有标记。单条消息测试会被拒绝的声明，经过组织自己的 Agent 与买方多轮对话后仍能通过。作者发布基准和代码。",
+          "first_published": "2026-12-23",
+          "sources": [
+            {
+              "title": "Vulnerabilities in LLM Judges for Cross-Organization Multi-Agent Systems",
+              "url": "https://arxiv.org/abs/2612.39883"
+            }
+          ],
+          "title": "Vulnerabilities in LLM Judges for Cross-Organization Multi-Agent Systems",
+          "venue": "arXiv 预印本（cs.CR，未经同行评审）",
+          "why": "企业正把审批、退款、对账等动作交给 Agent 间协商，LLM 裁判常被当作最后一道控制。这篇表明只测单条消息会高估裁判可靠性，多轮协商本身会放大漏洞，对设计 Agent 支付与采购授权的团队有直接参考价值。"
+        },
+        {
+          "boundary": "预印本，未经同行评审；假设攻击位于 f-散度球内且设计半径已知，实际内容投毒未必满足；实验限于三个文本任务和有限验证器类型，未在开放网络 Agent 或工具调用场景验证。",
+          "contribution": "研究被外部内容污染的 LLM Agent 如何用多轮质询的验证器（LLM 裁判或符号验证器）把关，并给出统计保证：把攻击建模为内容通道在 f-散度球内的任意扰动，用凸对偶把最坏风险上界化为名义分布上的稳健损失期望，提出 robust Learn-then-Test（RLTT），只用干净数据校准，在测试时抵御攻击。在 GSM8K、SST-2、ProofWriter 上，标准 Learn-then-Test 在 KL 攻击预算低至 0.01 时就违反保证，而 RLTT 在设计半径覆盖攻击时能守住。",
+          "first_published": "2026-12-23",
+          "sources": [
+            {
+              "title": "Robust Calibration of Interactive Verification Systems for LLM Agents",
+              "url": "https://arxiv.org/abs/2612.40035"
+            }
+          ],
+          "title": "Robust Calibration of Interactive Verification Systems for LLM Agents",
+          "venue": "arXiv 预印本（cs.CR，未经同行评审）",
+          "why": "这是本周少见的防御侧论文：不是再提一种攻击，而是给“验证器到底能不能信”一个可校准、可审计的误差上界。对需要让 Agent 处理不可信网页、邮件、文档并自动决策的团队，提供了把验证器误放率压到目标以下的统计方法。"
+        }
+      ],
+      "status": "ok"
+    },
+    "vulnerabilities": {
+      "empty_note": null,
+      "items": [
+        {
+          "action": "升级到 iOS/iPadOS 27.3.1（旧设备升至 18.7.13 等对应回补版本）；不要恢复来源不明的 iCloud 或本地备份；为高风险人员设备开启自动更新，并排查异常备份与恢复记录。",
+          "cve_ids": [
+            "CVE-2026-145459"
+          ],
+          "first_published": "2026-12-21",
+          "preconditions": "影响 iPhone 11 及后续机型与多款 iPad；需设备处理特制的 SQLite 数据库（本地攻击向量、高复杂度、需用户交互），不能远程直接触发。已升级到 27.3.1 或对应回补版本的不受影响；更早系统版本与具体机型需对照 Apple 公告。",
+          "severity": "high",
+          "sources": [
+            {
+              "title": "Apple patches MobileBackup zero-day flaw exploited in attacks",
+              "url": "https://www.bleepingcomputer.com/news/security/apple-patches-mobilebackup-zero-day-flaw-exploited-in-attacks/"
+            },
+            {
+              "title": "CISA KEV: CVE-2026-145459",
+              "url": "https://www.cisa.gov/known-exploited-vulnerabilities-catalog?field_cve=CVE-2026-145459"
+            },
+            {
+              "title": "ThaiCERT: Apple iOS/iPadOS updates",
+              "url": "https://www.thaicert.or.th/en/2026/12/23/apple-releases-ios-and-ipados-updates-to-fix-vulnerability-potentially-used-in-targeted-attacks/"
+            }
+          ],
+          "status": "in_wild",
+          "title": "CVE-2026-145459 — Apple iOS/iPadOS MobileBackup SQL 注入零日（在野利用）",
+          "what": "Apple 12 月 21 日发布 iOS/iPadOS 27.3.1 等更新，修复 MobileBackup 框架的 SQL 注入（CWE-89，CVSS 7.0）：处理特制 SQLite 数据库可导致任意代码执行，修复方式是限制备份流程处理 SQLite 的目录。Apple 称该漏洞“可能已在针对特定个人的极复杂攻击中被利用”，影响 iOS 27.3 之前的版本，由 OpenAI 的 Maddie Stone 与 Citizen Lab 的 Bill Marczak 报告。旧版本 18.7.13 等同步获得回补；CISA 12 月 22 日列入 KEV，联邦机构限期 12 月 25 日。",
+          "why": "这是本周唯一确认在野利用的移动端零日。触发虽需用户处理一个恶意备份或数据库、并非远程无交互，但“极复杂、针对个人”的措辞和报告人组合通常对应商业间谍软件级行动，记者、活动人士、企业高管等高风险人群应优先升级。"
+        },
+        {
+          "action": "升级到 Ops Manager 8.0.29 或 9.0.3（只补 MongoDB 服务器本身无效）；过渡期把 mms.user.invitationOnly 设为 true。检索 12 月以来 PASSWORD_RESET_EMAIL_SENT_AUDIT、PASSWORD_RESET_AUDIT、PASSWORD_UPDATED_AUDIT 中非预期的 Global Owner 重置，以及仅大小写或 Unicode 不同的新注册账号。",
+          "cve_ids": [
+            "CVE-2026-155101"
+          ],
+          "first_published": "2026-12-22",
+          "preconditions": "需启用自注册（MongoDB 称默认开启）并配置可外发邮件的服务器；目标为 Ops Manager 本地账号，用户名含 i 或 s（多数邮箱式登录名满足）；LDAP/SAML 用户不是直接目标，但本地 Global Owner 可被攻击。影响 8.0.0–8.0.28、9.0.0–9.0.2；8.0.29/9.0.3 及以上不受影响。",
+          "severity": "critical",
+          "sources": [
+            {
+              "title": "The Hacker News: MongoDB Ops Manager flaw",
+              "url": "https://thehackernews.com/2026/12/critical-mongodb-ops-manager-flaw-lets.html?m=1"
+            },
+            {
+              "title": "BleepingComputer: MongoDB Ops Manager admin password reset",
+              "url": "https://www.bleepingcomputer.com/news/security/critical-mongodb-ops-manager-flaw-lets-hackers-reset-admin-passwords/"
+            },
+            {
+              "title": "Public PoC repository",
+              "url": "https://github.com/Christbowel/CVE-2026-155101-POC"
+            }
+          ],
+          "status": "poc",
+          "status_note": "公开 PoC 于 12 月 23 日前后出现，但未被独立验证有效；无在野利用报告，未列入 KEV。",
+          "title": "CVE-2026-155101 — MongoDB Ops Manager 未认证 Global Owner 密码重置",
+          "what": "Ops Manager 密码重置流程对 Unicode 大小写的处理不一致：存储和查找按小写化处理，重置完成时却用忽略大小写的比较。未认证攻击者可注册一个与目标用户名仅差大小写或 Unicode 相似字母（如无点 ı、长 s ſ）的“孪生”账号，再用它的重置令牌改写真实 Global Owner 的密码。MongoDB 12 月 22 日公开公告（CVSS 4.0 9.3 / 3.1 9.8），影响 8.0.0–8.0.28 与 9.0.0–9.0.2，已在 12 月 3 日发布的 8.0.29 和 9.0.3 中修复；12 月 24 日更正了 CVE 记录中写错的版本范围。随后出现公开 PoC，尚无在野利用报告。",
+          "why": "无需任何凭据和用户交互即可接管 Ops Manager 的 Global Owner，等于控制所有组织和项目的管理台；自注册默认开启，邮箱式用户名的本地账号通常都含 i 或 s。这也是“同一用户名在存储与校验两条路径上规范化不一致”的典型认证缺陷，值得顺手检查其他产品的类似逻辑。"
+        },
+        {
+          "action": "升级到对应修复版本；无法立即升级时在配置中关闭 sqlExpressions 功能开关并重启（会破坏依赖它的面板和告警规则）；收紧匿名访问和 Viewer 角色授予，限制 Grafana 端口暴露。",
+          "cve_ids": [
+            "CVE-2026-142621"
+          ],
+          "first_published": "2026-12-22",
+          "preconditions": "需启用 SQL Expressions（Grafana 13.1.0 及以上默认启用，早期版本需开启 sqlExpressions）；攻击者需有 Viewer 权限或匿名 Viewer 访问。CNA 列出的受影响版本包括 12.1.10、12.2.8、12.3.6、12.4.2、13.0.0；修复见 12.4.18、13.0.16 及后续 13.x。无 Viewer 权限且未开匿名访问的实例不可直接触发。",
+          "severity": "critical",
+          "sources": [
+            {
+              "title": "Grafana security advisory CVE-2026-142621",
+              "url": "https://grafana.com/security/security-advisories/cve-2026-142621/"
+            },
+            {
+              "title": "The Hacker News: Grafana patches critical SQL expressions flaw",
+              "url": "https://thehackernews.com/2026/12/grafana-patches-critical-sql.html"
+            },
+            {
+              "title": "CVE-2026-142621 record",
+              "url": "https://www.cve.org/CVERecord?id=CVE-2026-142621"
+            }
+          ],
+          "status": "disclosed",
+          "status_note": "无确认在野利用，未见经独立验证的公开利用代码。",
+          "title": "CVE-2026-142621 — Grafana SQL Expressions 竞态致内存破坏与 RCE",
+          "what": "Grafana 的 SQL Expressions 在分组查询中处理递归 CTE 时存在竞态（CWE-362），可破坏进程内存，导致实例崩溃，并可能以 Grafana 进程权限执行任意代码。Grafana 12 月 22 日发布公告（CVSS 4.0 9.2），攻击者只需 Viewer 角色；若开启匿名 Viewer 访问则可匿名触发。13.1.0 起 SQL Expressions 默认开启，更早版本需显式打开 sqlExpressions 开关。修复版本为 12.4.18、13.0.16、13.1.13、13.2.9、13.3.4、13.4.1；目前无确认在野利用，漏洞由 OpenAI 报告。",
+          "why": "Grafana 通常是监控和可观测性的统一入口，很多实例把 Viewer 权限大范围授予团队甚至匿名访客。一个只读角色就能打崩实例并可能升级为代码执行，说明“只读”并非低风险；13.1 以上默认开启该功能后，未额外配置的实例都在暴露面内。"
+        },
+        {
+          "action": "升级到 CatDV Server 10.8.1 及以上，联网实例优先。升级不会清除已创建的后门管理员，需审计账号和权限并轮换管理员凭据；检查报表、计划任务和异常可执行文件；将 Admin Panel 和 Data API 限制到可信 IP，移除不必要的 Installation Wizard 文件。",
+          "cve_ids": [
+            "CVE-2026-156441",
+            "CVE-2026-156442"
+          ],
+          "first_published": "2026-12-21",
+          "preconditions": "影响 CatDV Server 10.8.1 之前所有版本；CVE-2026-156441 无需认证，只需能访问 CatDV 服务端口或管理界面；CVE-2026-156442 需要高权限已认证用户。10.8.1 及以上不受影响；严格限制访问的内网部署风险较低，但升级后仍需审计既有账号。",
+          "severity": "critical",
+          "sources": [
+            {
+              "title": "The Hacker News: Quantum CatDV zero-days exploited",
+              "url": "https://thehackernews.com/2026/12/hackers-exploit-two-quantum-catdv-zero.html"
+            },
+            {
+              "title": "CISA KEV: CVE-2026-156441",
+              "url": "https://www.cisa.gov/known-exploited-vulnerabilities-catalog?field_cve=CVE-2026-156441"
+            },
+            {
+              "title": "ThaiCERT: CISA warns on CatDV and Movable Type",
+              "url": "https://www.thaicert.or.th/en/2026/12/25/cisa-warns-of-four-actively-exploited-vulnerabilities-in-quantum-catdv-server-and-movable-type-risking-system-takeover-and-unauthorized-access-to-sensitive-data/"
+            }
+          ],
+          "status": "in_wild",
+          "title": "CVE-2026-156441 / CVE-2026-156442 — Quantum CatDV Server 未认证创建管理员账号（在野利用）",
+          "what": "CatDV Server 10.8.1 之前存在缺失认证（CWE-306，CVSS 9.1）：远程未认证攻击者可创建任意用户（包括管理员）并据此登录；同批的 CVE-2026-156442 是需高权限认证用户的 SQL 注入。Quantum 确认一名运行 10.8.0 的客户遭攻击：攻击者创建未授权管理员账号登录后，滥用报表功能向底层服务器写文件。CISA 12 月 23 日将两漏洞列入 KEV，限期 12 月 26 日；修复版 10.8.1 已于 12 月 4 日发布。",
+          "why": "这是又一组“补丁已出、公告滞后”的在野利用。媒体制作和资产管理团队常把 CatDV 开放给远程剪辑师与合作伙伴，一旦被创建管理员账号，攻击者可直接在服务器落文件。KEV 只给 3 天处置窗口，暴露实例需要立刻处理。"
+        }
+      ],
+      "status": "ok"
+    }
+  },
+  "window": {
+    "end": "2026-12-26T06:00:00+08:00",
+    "start": "2026-12-19T06:00:00+08:00"
+  }
+}

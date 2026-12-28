@@ -1,0 +1,141 @@
+{
+  "attempts": [
+    {
+      "cli_version": "2.1.358",
+      "duration_seconds": 430.723,
+      "error": null,
+      "exit_code": 0,
+      "has_result": true,
+      "is_error": false,
+      "kind": "initial",
+      "model": "deepseek-v4-flash",
+      "num_turns": 67,
+      "outcome": "ok",
+      "parse_errors": 0,
+      "phase": "main",
+      "requests_delta": 80,
+      "timed_out": false,
+      "tool_calls": 66,
+      "usage_delta": 2497832,
+      "usage_total": 2497832
+    }
+  ],
+  "config": {
+    "deep_dive": false,
+    "max_tokens": 3000000,
+    "report_type": "weekly",
+    "run_ahead_hours": 0,
+    "time": "06:00",
+    "timezone": "Asia/Shanghai",
+    "weekday": 5
+  },
+  "deep_dive": {
+    "enabled": false,
+    "status": "disabled"
+  },
+  "dry_run": false,
+  "evidence_urls_count": 431,
+  "failed_sections": [],
+  "generated_at": "2026-12-28T15:07:36.299798+00:00",
+  "image": "briefing-agent:7878e0eab7edb5dcfd4444ec51184d23ac2f05d1",
+  "lengths": {
+    "deep_dive_max_units": 3000,
+    "deep_dive_min_units": 1000,
+    "deep_dive_units": null,
+    "final_units": 3805,
+    "initial_projected_units": 3805,
+    "limit": 5000,
+    "total_units": 3805
+  },
+  "model": "deepseek-v4-flash",
+  "outputs": {
+    "report.json_sha256": "ea05dd5d651f8fd9a2ad56a3dcd119737ed4b65e55247d6e662f61f7eba5ac45",
+    "report.md_sha256": "d5a5e1260eaa5c04deb74ec1372aa7f2b7081da2238785c7148793691f1bbc0f"
+  },
+  "previous_reports": [
+    "2026-12-19"
+  ],
+  "prompt_sha256": "786c1e4e2eef71388d3416ed41600217c17ca093a01035619a2251d802b03196",
+  "publish_date": "2026-12-26",
+  "repair": {
+    "attempted": false,
+    "errors_prompted": [],
+    "post_repair_errors": [],
+    "skipped_reason": "无需打回"
+  },
+  "repair_prompt_sha256": null,
+  "report_id": "weekly:2026-12-26",
+  "report_type": "weekly",
+  "schema_version": 1,
+  "token_usage": {
+    "exhausted": false,
+    "max_tokens": 3000000,
+    "requests": 80,
+    "total_tokens": 2497832
+  },
+  "tool_calls_count": 66,
+  "validation": {
+    "final": {
+      "global_errors": [],
+      "ok": true,
+      "sections": {
+        "incidents": {
+          "errors": [],
+          "item_count": 2,
+          "ok": true
+        },
+        "judgment": {
+          "errors": [],
+          "item_count": 1,
+          "ok": true
+        },
+        "papers": {
+          "errors": [],
+          "item_count": 3,
+          "ok": true
+        },
+        "vulnerabilities": {
+          "errors": [],
+          "item_count": 4,
+          "ok": true
+        }
+      }
+    },
+    "initial": {
+      "global_errors": [],
+      "ok": true,
+      "sections": {
+        "incidents": {
+          "errors": [],
+          "item_count": 2,
+          "ok": true
+        },
+        "judgment": {
+          "errors": [],
+          "item_count": 1,
+          "ok": true
+        },
+        "papers": {
+          "errors": [],
+          "item_count": 3,
+          "ok": true
+        },
+        "vulnerabilities": {
+          "errors": [],
+          "item_count": 4,
+          "ok": true
+        }
+      }
+    },
+    "repaired": null
+  },
+  "window": {
+    "end": "2026-12-26T06:00:00+08:00",
+    "start": "2026-12-19T06:00:00+08:00"
+  },
+  "workflow": {
+    "repo": "01-creative/daily-news",
+    "run_id": "52320758824",
+    "run_url": "https://github.com/01-creative/daily-news/actions/runs/52320758824"
+  }
+}
