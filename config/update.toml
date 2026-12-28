@@ -1,0 +1,14 @@
+# config/update.toml — 改完保存走 PR，CI 校验，下一次心跳生效
+[update]
+report_type = "weekly"       # weekly=周报，daily=日报
+weekday = "saturday"         # 周报用；monday..sunday 或 周一..周日/周天
+time = "06:00"               # 正式发布时间，Asia/Shanghai
+run_ahead_hours = 0          # 0=到点开始，完成后立即推送；>0=提前 X 小时开始，到点再推送
+timezone = "Asia/Shanghai"
+enabled = true
+
+[experimental]
+deep_dive = false            # 长篇解读，默认关闭
+
+[limits]
+max_tokens = 3000000         # 每期总量熔断线（输入+输出+工具内容）
