@@ -1,0 +1,245 @@
+name: Briefing automation
+
+on:
+  schedule:
+    # Heartbeat only: due-time/report type/advance hours come from config/update.toml.
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Generate and validate only; do not commit to main or push Feishu"
+        required: false
+        type: boolean
+        default: false
+      force:
+        description: "Ignore an existing report or failed marker and regenerate"
+        required: false
+        type: boolean
+        default: false
+      publish_date:
+        description: "Optional target publish date (YYYY-MM-DD); for reruns/dry-runs"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: briefing
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.12"
+  BRIEFING_IMAGE: "briefing-agent:${{ github.sha }}"
+  BRIEFING_MAIN_TIMEOUT_SECONDS: "2400"
+  BRIEFING_REPAIR_TIMEOUT_SECONDS: "1500"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      action: ${{ steps.plan.outputs.action }}
+      dry_run: ${{ steps.plan.outputs.dry_run }}
+      plan: ${{ steps.plan.outputs.plan_json }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install runtime dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Plan due report
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REF: ${{ github.ref }}
+          DRY_RUN_INPUT: ${{ inputs.dry_run }}
+          FORCE_INPUT: ${{ inputs.force }}
+          PUBLISH_DATE_INPUT: ${{ inputs.publish_date }}
+          # Booleans only (never the values): fail before spending model tokens
+          # when a secret required for the requested run is missing.
+          HAS_MODEL_KEY: ${{ secrets.ANTHROPIC_AUTH_TOKEN != '' }}
+          HAS_PUSH_TOKEN: ${{ secrets.BRIEFING_PUSH_TOKEN != '' }}
+          HAS_FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=()
+          case "${DRY_RUN_INPUT:-false}" in true|True|1) args+=(--dry-run) ;; esac
+          case "${FORCE_INPUT:-false}" in true|True|1) args+=(--force) ;; esac
+          if [ -n "${PUBLISH_DATE_INPUT:-}" ]; then
+            args+=(--publish-date "${PUBLISH_DATE_INPUT}")
+          fi
+          python -m briefing plan "${args[@]}"
+
+  generate:
+    needs: plan
+    if: needs.plan.outputs.action == 'generate'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      PLAN_JSON: ${{ needs.plan.outputs.plan }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install runtime dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Build agent/relay image
+        run: docker build --file briefing/sandbox/Dockerfile --tag "$BRIEFING_IMAGE" .
+
+      - name: Generate and validate
+        env:
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.ANTHROPIC_AUTH_TOKEN }}
+          OUT_DIR: ${{ runner.temp }}/briefing-out
+          RAW_DIR: ${{ runner.temp }}/briefing-raw
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT_DIR" "$RAW_DIR"
+          python -m briefing generate --out "$OUT_DIR" --raw-dir "$RAW_DIR" --image "$BRIEFING_IMAGE"
+
+      - name: Upload sanitized output
+        if: success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: briefing-output
+          path: ${{ runner.temp }}/briefing-out
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Upload raw agent events
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: briefing-raw
+          path: ${{ runner.temp }}/briefing-raw
+          if-no-files-found: ignore
+          retention-days: 90
+
+  publish:
+    needs: [plan, generate]
+    if: >-
+      always() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.action == 'generate' &&
+      needs.plan.outputs.dry_run != 'true' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      # Read-only checkout first so requirements.txt and the briefing package
+      # exist for pip/download steps; the PAT checkout happens only after them.
+      - name: Checkout (read-only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install runtime dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Download sanitized output
+        if: needs.generate.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: briefing-output
+          path: ${{ runner.temp }}/briefing-out
+
+      # Checkout (and its persisted PAT) happens only after pip/artifact steps:
+      # a compromised dependency must not be able to read the push token.
+      - name: Checkout main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.BRIEFING_PUSH_TOKEN }}
+          persist-credentials: true
+
+      - name: Publish report and send Feishu
+        env:
+          BRIEFING_PUSH_TOKEN: ${{ secrets.BRIEFING_PUSH_TOKEN }}
+          FEISHU_WEBHOOK: ${{ secrets.FEISHU_WEBHOOK }}
+          PLAN_JSON: ${{ needs.plan.outputs.plan }}
+          GENERATE_RESULT: ${{ needs.generate.result }}
+          ARTIFACT_DIR: ${{ runner.temp }}/briefing-out
+          RECEIPT_PATH: ${{ runner.temp }}/publish-receipt.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m briefing publish \
+            --artifact-dir "$ARTIFACT_DIR" \
+            --generate-result "$GENERATE_RESULT" \
+            --receipt "$RECEIPT_PATH"
+
+      - name: Upload publish receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: briefing-publish
+          path: ${{ runner.temp }}/publish-receipt.json
+          if-no-files-found: ignore
+          retention-days: 90
+
+  finalize:
+    needs: [plan, generate, publish]
+    if: >-
+      always() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.action == 'generate' &&
+      needs.plan.outputs.dry_run != 'true' &&
+      (needs.generate.result != 'success' || needs.publish.result != 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout (read-only)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install runtime dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Ensure failure marker for publish-setup failures
+        env:
+          BRIEFING_PUSH_TOKEN: ${{ secrets.BRIEFING_PUSH_TOKEN }}
+          PLAN_JSON: ${{ needs.plan.outputs.plan }}
+          GENERATE_RESULT: ${{ needs.generate.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          GITHUB_SERVER_URL: ${{ github.server_url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m briefing mark-failed

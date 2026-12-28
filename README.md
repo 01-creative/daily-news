@@ -4,19 +4,36 @@
 
 ## 当前状态（2026-12-28）
 
-旧版直推 `main` 的周报 workflow 与旧脚本已移除；新的**内容管线核心**已落地：
-配置/调度、周报与日报的逐栏目 JSON Schema、来源/时间窗/去重/安全校验、确定性 Markdown 渲染，以及周报/日报提示词模板。
+旧版直推 `main` 的周报 workflow 与旧脚本已移除；新管线已经接上：
 
-沙箱运行时、调度/发布 workflow 与长篇解读仍在迁移；迁移完成前，新的周报/日报暂不自动生成。
-当前默认配置为周报、周六 06:00（Asia/Shanghai），见 [`config/update.toml`](config/update.toml)。
+- `briefing.yml` 每 15 分钟心跳，按配置判断到期（周报周六 06:00，Asia/Shanghai；可配日报/提前运行）。
+- 内容由隔离沙箱里的 Claude Code 通过 WebSearch/WebFetch/Bash 研究并输出分栏 JSON；程序逐栏目校验，最多打回一次；Markdown 确定性渲染。
+- 通过校验后由受信发布步骤直接提交 `main`（仅报告/JSON/审计路径），推送飞书；失败会记录到 `automation-state` 并跳过后续自动重试，可用手动 `force` 重跑。
+- 原始 agent 事件流保留 90 天 artifact；提交内保存脱敏审计、最终 JSON 与失败原因。
+
+长篇解读（`experimental.deep_dive`）当前仍为实验性预留：默认 `false`；设为 `true` 时生成阶段会明确报未启用，待后续接入。
+默认配置见 [`config/update.toml`](config/update.toml)。运行、手动触发、失败处理、安全边界与审计说明见 [`docs/operations.md`](docs/operations.md)。
 
 ## 目录
 
-- `ctf-training/周报/`、`ctf-training/日报/`：历史报告
-- `briefing/`：内容管线核心模块与 `prompts/` 提示词模板
+- `ctf-training/周报/`、`ctf-training/日报/`：报告与 JSON 归档（`json/`）
+- `audit/`：每期脱敏审计（工具调用摘要、运行记录）
+- `briefing/`：配置/调度、schema/校验/渲染、提示词、沙箱/relay、发布与 CLI
+- `briefing/sandbox/Dockerfile`、`package.json`/`package-lock.json`：agent/relay 镜像与固定 Claude Code 版本
 - `config/update.toml`：报告类型、星期/时间、提前运行、token 上限与长篇解读开关
-- `.github/workflows/`：CI 与快照 tag（生成/发布 workflow 待迁移）
-- `tests/`：测试
+- `.github/workflows/`：CI、心跳生成/发布、快照/报告 tag
+- `docs/operations.md`：运行手册
+- `tests/`：测试（不依赖 Docker/网络的单测；端到端在 Actions 干跑）
+
+## 手动运行
+
+在 Actions 的 **Briefing automation** → Run workflow 中按需选择：
+
+- `dry_run=true`：生成/校验/出产物，不提交 `main`、不发飞书；
+- `force=true`：忽略已有报告/失败标记，重新生成（真实运行会发布）；
+- `publish_date=YYYY-MM-DD`：指定目标发布日（周报必须是配置的星期几）。
+
+正式手动入口在 `main`（工作流需先在默认分支存在）；真实运行只能从 `main` 触发，分支只允许 `dry_run`（本次 PR 的临时 smoke 已移除）。`dry_run` 与真实运行都会检查所需 secrets 是否存在（只判断存在性，不读取值）。失败标记、finalize 兜底与飞书失败边界见 [`docs/operations.md`](docs/operations.md)。
 
 ## 本地开发
 

@@ -23,12 +23,38 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag="snapshot-$(date +%Y.%m.%d)-${GITHUB_RUN_NUMBER}"
-          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-            echo "Tag $tag already exists"
-            exit 0
-          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "$tag" -m "Snapshot of main at ${GITHUB_SHA}"
-          git push origin "$tag"
+          create_tag() {
+            local tag="$1" message="$2"
+            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              echo "Tag $tag already exists"
+              return 0
+            fi
+            git tag -a "$tag" -m "$message"
+            git push origin "$tag"
+          }
+          create_tag "snapshot-$(date +%Y.%m.%d)-${GITHUB_RUN_NUMBER}" \
+            "Snapshot of main at ${GITHUB_SHA}"
+
+          # A report is published by a direct main commit that adds
+          # ctf-training/{周报,日报}/YYYY-MM-DD.md. Tag that publication
+          # separately; snapshot tags cover every main push (PRs included).
+          if git rev-parse -q --verify "HEAD^" >/dev/null; then
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                ctf-training/周报/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].md)
+                  stem="${path##*/}"
+                  report_date="${stem%.md}"
+                  create_tag "report-weekly-${report_date}" \
+                    "Weekly report ${report_date} (commit ${GITHUB_SHA})"
+                  ;;
+                ctf-training/日报/[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].md)
+                  stem="${path##*/}"
+                  report_date="${stem%.md}"
+                  create_tag "report-daily-${report_date}" \
+                    "Daily report ${report_date} (commit ${GITHUB_SHA})"
+                  ;;
+              esac
+            done < <(git diff --name-only --diff-filter=A -z "HEAD^" "HEAD")
+          fi
