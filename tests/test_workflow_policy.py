@@ -152,6 +152,26 @@ def test_briefing_secret_boundaries() -> None:
     assert publish_checkout[0]["with"]["token"] == "${{ secrets.BRIEFING_PUSH_TOKEN }}"
     assert publish_checkout[0]["with"]["ref"] == "main"
     assert publish_checkout[0]["with"]["fetch-depth"] == 0
+    # The PAT checkout must come after pip/artifact steps so install-time code
+    # cannot read the token from .git/config.
+    publish_steps = jobs["publish"]["steps"]
+    checkout_index = next(
+        i
+        for i, step in enumerate(publish_steps)
+        if str(step.get("uses", "")).startswith("actions/checkout@")
+    )
+    install_index = next(
+        i
+        for i, step in enumerate(publish_steps)
+        if step.get("name") == "Install runtime dependencies"
+    )
+    download_index = next(
+        i
+        for i, step in enumerate(publish_steps)
+        if str(step.get("uses", "")).startswith("actions/download-artifact@")
+    )
+    assert install_index < checkout_index
+    assert download_index < checkout_index
 
     # Finalizer gets only the push PAT (to write the state branch), never the
     # model key or the Feishu webhook.
