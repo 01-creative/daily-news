@@ -432,8 +432,8 @@ def test_enabled_deep_dive_runs_second_call_and_publishes_segment(
     assert result.failed_sections == ()
     assert FakeSandbox.phases == ["main", "deep_dive"]
     assert [item.kwargs["max_tokens"] for item in FakeSandbox.instances] == [
-        3_000_000,
-        2_999_900,
+        5_000_000,
+        4_999_900,
     ]
     markdown = (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
     assert "━━━━ 长篇解读 ━━━━" in markdown
@@ -529,8 +529,8 @@ def test_deep_dive_is_skipped_when_budget_is_insufficient(
     report = _report()
     FakeSandbox.sessions = [_session(report, [VULN_URL, PAPER_URL])]
     FakeSandbox.usage_payload = {
-        "max_tokens": 3_000_000,
-        "total_tokens": 3_000_000,
+        "max_tokens": 5_000_000,
+        "total_tokens": 5_000_000,
         "requests": 10,
         "exhausted": True,
     }

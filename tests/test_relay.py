@@ -471,7 +471,7 @@ def test_config_defaults_and_env_overrides() -> None:
     assert defaults.upstream_base_url == "https://api.deepseek.com/anthropic"
     assert defaults.api_key == REAL_KEY
     assert defaults.dummy_token == DUMMY_TOKEN
-    assert defaults.max_tokens == 3_000_000
+    assert defaults.max_tokens == 5_000_000
     assert defaults.host == "0.0.0.0"
     assert defaults.port == 8787
     assert defaults.upstream_timeout == 300.0
