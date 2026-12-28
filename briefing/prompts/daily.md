@@ -37,7 +37,7 @@
 
 每条必须写清 `context`、`what`、`why`、`action`、`status`、`preconditions`、`first_published`、`sources`；`severity` 参考官方/CVSS；有分歧写进 `status_note`；`status` 为 `disputed` 时 `status_note` 必填并写明争议点。`status` 用 `in_wild`/`poc`/`disclosed`/`disputed`/`unknown`，不要把有 PoC 写成已在野。
 
-**组件背景（`context`）是必填项**：读者不应该第一次听说一个系统、却只看到"该系统存在 XX 漏洞"。对非大众组件，用 2–4 句交代它是什么、谁在用、常见部署/暴露面、版本与维护状态（有来源才写）；对 Nginx/Apache/PHP/WordPress/iOS/Chrome 等读者熟悉的组件，用 1 句点出它在真实环境中的角色即可。不要把背景写成与漏洞无关的公司广告；不要编造市场规模或部署量。
+**组件背景（`context`）是必填项**：读者不应该第一次听说一个系统、却只看到"该系统存在 XX 漏洞"。对非大众组件，用 2–4 句交代它是什么、谁在用、常见部署/暴露面、推出时间/版本沿革与维护状态（有来源才写）；对 Nginx/Apache/PHP/WordPress/iOS/Chrome 等读者熟悉的组件，用 1 句点出它在真实环境中的角色即可。不要把背景写成与漏洞无关的公司广告；不要编造市场规模或部署量（有公开部署/装机信息才引用）。
 
 ### 2. 学术论文（`papers`）
 
