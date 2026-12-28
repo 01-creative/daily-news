@@ -2,22 +2,22 @@
   "attempts": [
     {
       "cli_version": "2.1.358",
-      "duration_seconds": 430.723,
+      "duration_seconds": 345.431,
       "error": null,
       "exit_code": 0,
       "has_result": true,
       "is_error": false,
       "kind": "initial",
       "model": "deepseek-v4-flash",
-      "num_turns": 67,
+      "num_turns": 63,
       "outcome": "ok",
       "parse_errors": 0,
       "phase": "main",
-      "requests_delta": 80,
+      "requests_delta": 62,
       "timed_out": false,
-      "tool_calls": 66,
-      "usage_delta": 2497832,
-      "usage_total": 2497832
+      "tool_calls": 62,
+      "usage_delta": 1847445,
+      "usage_total": 1847445
     }
   ],
   "config": {
@@ -34,28 +34,28 @@
     "status": "disabled"
   },
   "dry_run": false,
-  "evidence_urls_count": 431,
+  "evidence_urls_count": 311,
   "failed_sections": [],
-  "generated_at": "2026-12-28T15:07:36.299798+00:00",
-  "image": "briefing-agent:7878e0eab7edb5dcfd4444ec51184d23ac2f05d1",
+  "generated_at": "2026-12-28T16:54:10.781704+00:00",
+  "image": "briefing-agent:c16dc6b14fbb5de3ecb844813665d9b5e5dd5fb7",
   "lengths": {
     "deep_dive_max_units": 3000,
     "deep_dive_min_units": 1000,
     "deep_dive_units": null,
-    "final_units": 3805,
-    "initial_projected_units": 3805,
+    "final_units": 4903,
+    "initial_projected_units": 4903,
     "limit": 5000,
-    "total_units": 3805
+    "total_units": 4903
   },
   "model": "deepseek-v4-flash",
   "outputs": {
-    "report.json_sha256": "ea05dd5d651f8fd9a2ad56a3dcd119737ed4b65e55247d6e662f61f7eba5ac45",
-    "report.md_sha256": "d5a5e1260eaa5c04deb74ec1372aa7f2b7081da2238785c7148793691f1bbc0f"
+    "report.json_sha256": "c49f915a0a83be9708dd8d4b69953e25a560e3d25569ec5f79e20e47f1f48719",
+    "report.md_sha256": "a44e028695d2b20431f94a803088d9eda2dfc4a8bc7d597d73468ea46d1d8e82"
   },
   "previous_reports": [
     "2026-12-19"
   ],
-  "prompt_sha256": "786c1e4e2eef71388d3416ed41600217c17ca093a01035619a2251d802b03196",
+  "prompt_sha256": "c671e9e8c43317dc718b46970bfa05cd712336956939c9df964988fbffc39077",
   "publish_date": "2026-12-26",
   "repair": {
     "attempted": false,
@@ -70,10 +70,10 @@
   "token_usage": {
     "exhausted": false,
     "max_tokens": 3000000,
-    "requests": 80,
-    "total_tokens": 2497832
+    "requests": 62,
+    "total_tokens": 1847445
   },
-  "tool_calls_count": 66,
+  "tool_calls_count": 62,
   "validation": {
     "final": {
       "global_errors": [],
@@ -135,7 +135,7 @@
   },
   "workflow": {
     "repo": "01-creative/daily-news",
-    "run_id": "52320758824",
-    "run_url": "https://github.com/01-creative/daily-news/actions/runs/52320758824"
+    "run_id": "52340332429",
+    "run_url": "https://github.com/01-creative/daily-news/actions/runs/52340332429"
   }
 }
