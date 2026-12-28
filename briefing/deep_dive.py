@@ -18,7 +18,12 @@ from typing import Any
 
 from briefing.render import render_deep_dive
 from briefing.text import count_units
-from briefing.validate import _check_source_url, _unsafe_reasons, normalize_url
+from briefing.validate import (
+    _check_source_url,
+    _unsafe_reasons,
+    has_form_label_prefix,
+    normalize_url,
+)
 
 SEEDS: tuple[str, ...] = ("cairn", "artex", "REA", "artexPOT")
 MIN_UNITS = 1000
@@ -617,6 +622,16 @@ def _validate_segment(
     analysis = _text(raw.get("analysis"), "deep_dive.analysis", min_len=200, max_len=2000)
     impact = _text(raw.get("impact"), "deep_dive.impact", min_len=100, max_len=1200)
     outlook = _text(raw.get("outlook"), "deep_dive.outlook", min_len=50, max_len=800)
+    for label, value in (
+        ("deep_dive.title", title),
+        ("deep_dive.background", background),
+        ("deep_dive.analysis", analysis),
+        ("deep_dive.impact", impact),
+        ("deep_dive.outlook", outlook),
+        ("plan.topic.title", topic["title"]),
+    ):
+        if has_form_label_prefix(value):
+            raise DeepDiveError(f"{label} 不得以字段标签开头（如'背景/时间线：'）；请写成完整段落")
     sources = _url_list(raw.get("sources"), "deep_dive.sources", max_items=5, required=True)
     for index, url in enumerate(sources):
         if url not in evidence:
