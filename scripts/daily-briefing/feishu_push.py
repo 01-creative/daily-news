@@ -2,9 +2,10 @@
 import os
 import re
 import sys
-import requests
 from datetime import datetime
 from pathlib import Path
+
+import requests
 
 MAX_UNITS = 5000
 
