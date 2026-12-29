@@ -2,6 +2,7 @@
   "name": "daily-news-briefing-runtime",
   "version": "0.1.0",
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
   "description": "Pinned Claude Code runtime for daily-news sandboxed briefing generation",
   "engines": {
     "node": ">=22"

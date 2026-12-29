@@ -4,6 +4,8 @@
 
 **公开可见性注意**：公开仓库里的报告、JSON、audit、`automation-state`、Actions 日志以及 `briefing-output`/`briefing-raw` artifacts 对已登录的 GitHub 用户可见/可下载（`briefing-raw` 含原始 prompt 与 agent 事件流，保留 90 天）。**公开仓库的 fork 不能改为私有**；需要私有项目时，请用 **Use this template** 创建新仓库时选 **Private**，或从私有模板开始。不要把不想公开的内容写进报告、提示词、测试或仓库文件。
 
+**许可证注意**：本仓库采用 **MIT + No Capture License (MITNC-1.1)**（source-available，非 OSI 开源；GitHub 显示 Other）。基于它创建的项目、fork、模板仓库和分发物必须保留 `LICENSE`、版权声明与 Section 2（flow-down），不能改成 MIT 或闭源。非 Excluded Party 可以商用；落入 Section 2 的 AI 实验室/受限服务等不能使用/抓取 Work。详情见 [`LICENSE`](../LICENSE) 与 [the-shop/mitnc](https://github.com/the-shop/mitnc)。
+
 > 本指南面向想复制这套自动化的人。若只在本仓库维护，请看 [`README.md`](../README.md) 与 [`operations.md`](operations.md)。
 
 ## 0. 先选方式
@@ -74,7 +76,7 @@ max_tokens = 5000000         # 每期 token 熔断线（当前默认 5M）
 - **改报告栏目/渲染/提示词**：同步更新 `briefing/schemas.py`、`validate.py`、`render.py`、`prompts/`、`tests/`，并跑完整 `pytest -q` 和 `ruff check .`。
 - **轮换凭据**：先在 Actions 更新 secret，再撤销旧 key/webhook/PAT；泄露时先撤销，再查 audit/artifacts/提交历史，不要把密钥写进 issue/PR。
 - **安全**：secrets 只放 Actions；真实模型 key 只在 relay，agent 只拿 dummy；PAT 只授权本仓库。**公开仓库下**，报告、JSON、audit、`automation-state`、Actions 日志与 `briefing-output`/`briefing-raw` artifacts 对已登录的 GitHub 用户可见/可下载（raw 含原始 prompt/事件，保留 90 天）；**公开 fork 不能改为私有**，需要私密项目请用 Private template。不要把私密内容写进报告/提示词/测试。
-- **许可**：本仓库采用 MIT License（见 [`LICENSE`](../LICENSE)）；保留版权与许可声明即可商用/修改/再发布，无担保。
+- **许可**：本仓库采用 **MIT + No Capture License (MITNC-1.1)**（`LicenseRef-MITNC-1.1`；source-available，非 OSI 开源；GitHub 显示 Other，无担保）。**NC 是 No Capture，不是 NonCommercial**：非 Excluded Party 可以商用、修改、再发布；Section 2 定义的 Excluded Party（满足特定行为的 AI 实验室及其受限服务等）不得使用、抓取、训练、评测 Work。基于本仓库创建的项目/fork/template/分发物**必须保留** `LICENSE`、版权声明、SPDX 标识与 Section 2（flow-down），不能改成 MIT/闭源，也不能向 Excluded Party 转授权；公开 fork 不可改私有，私有 template 仍受该许可约束。完整判定/safe harbor 以 [`LICENSE`](../LICENSE) 和 [上游](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE) 为准。
 
 ## 6. 常见问题
 
@@ -83,3 +85,5 @@ max_tokens = 5000000         # 每期 token 熔断线（当前默认 5M）
 - **能直接用维护者的 key 吗？** 不能；fork/template 不会复制 secrets，也不应索取或共用。请使用自己的 API key、PAT 和飞书机器人。
 - **这个仓库只有维护者能用吗？** 仓库公开，任何人都能看/fork/template；但只有维护者（以及被邀请的 collaborator）能直接向本仓库推送/触发使用维护者 secrets 的运行。其他人应创建自己的仓库，按本指南配置。
 - **能改模型/供应商吗？** 默认 DeepSeek Anthropic 兼容接口；换供应商需要改代码并验证，不能只换 secret。
+- **能商用吗？** 对非 Excluded Party：可以，MITNC 的 NC 是 No Capture，不是 NonCommercial；但必须保留许可证与 flow-down。商业使用前请自行确认你的主体不落入 Section 2，并咨询法务；来源许可不是法律意见。
+- **能改成 MIT 或闭源吗？** 不能。衍生/分发物必须保留 MITNC-1.1 与 Section 2；私有 template 也不能移除许可证条件。若需其他授权，联系版权持有者。
