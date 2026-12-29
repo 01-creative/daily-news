@@ -1,5 +1,7 @@
 # daily-news
 
+[![License: MITNC-1.1](https://img.shields.io/badge/License-MITNC--1.1-red.svg)](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)
+
 网络安全日报/周报的自动化仓库。报告归档在 `ctf-training/`，由自动化生成；请勿手工修改生成结果。
 
 ## 当前状态（2026-12-28）
@@ -19,7 +21,7 @@
 
 ## 基于本仓库创建自己的项目
 
-本仓库是公开的，但**Actions secrets、发布 PAT、飞书 webhook、`automation-state` 状态分支和已有报告都属于当前维护者**，不应该也不会被其他人共用。其他人要运行自己的 news 项目，请使用 GitHub 的 **Use this template**（本仓库已设为 template）或 fork，然后配置自己的 Actions secrets 与 `config/update.toml`。完整步骤（权限、secrets、分支保护、首次干跑/真实运行、自定义模型/飞书、费用与安全边界）见 [`docs/fork-setup.md`](docs/fork-setup.md)。
+本仓库是公开的，但**Actions secrets、发布 PAT、飞书 webhook、`automation-state` 状态分支和已有报告都属于当前维护者**，不应该也不会被其他人共用。其他人要运行自己的 news 项目，请使用 GitHub 的 **Use this template**（本仓库已设为 template）或 fork，然后配置自己的 Actions secrets 与 `config/update.toml`。完整步骤（权限、secrets、分支保护、首次干跑/真实运行、自定义模型/飞书、费用与安全边界）见 [`docs/fork-setup.md`](docs/fork-setup.md)。基于本仓库的衍生项目/分发必须保留 `LICENSE` 与 MITNC-1.1 的 flow-down 条款，不能改成 MIT 或闭源。
 
 ## 目录
 
@@ -58,4 +60,9 @@ python -m venv .venv
 
 ## License
 
-MIT；见 [`LICENSE`](LICENSE)。基于本仓库创建自己的项目时，保留版权与许可声明即可。
+本仓库采用 **MIT + No Capture License (MITNC-1.1)**（SPDX：`LicenseRef-MITNC-1.1`；source-available，**不是 OSI 开源**，GitHub 会显示为 Other）。完整条款见 [`LICENSE`](LICENSE)，上游模板：[the-shop/mitnc v1.1](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)。
+
+- **NC = No Capture，不是 NonCommercial**：非 Excluded Party 可以商用、修改、再发布；只有落入 LICENSE Section 2 的 AI 实验室/受限服务等 Excluded Party 被禁止使用、抓取、训练、评测等。具体判定与 safe harbor 以 LICENSE 为准。
+- 分发/衍生/再发布必须保留版权声明、完整 LICENSE、SPDX 标识与 Section 2（flow-down），并不得向 Excluded Party 转授权；不能改成 MIT/闭源。
+- 本仓库自动化运行时依赖 `@anthropic-ai/claude-code` CLI（模型默认经 relay 走 DeepSeek）；MITNC 限制的是 Excluded Party 对 Work 的使用/抓取，不改变非 Excluded 用户自选工具的权利。若你的主体属于 Excluded Party，请不要使用本仓库。
+- 2026-12-29 从 MIT 切换为 MITNC-1.1；此前已发布的副本仍适用其当时的 MIT 条款。如你想要的是冻结的 MITNC-1.0（No Claude 版）或 MIT 非商用条款，请说明后再调整。
