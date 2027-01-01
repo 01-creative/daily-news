@@ -1,9 +1,9 @@
 {
   "failed_reports": {
     "weekly:2027-01-02": {
-      "failed_at": "2027-01-01T22:16:38.886676+00:00",
+      "failed_at": "2027-01-01T22:17:08.188700+00:00",
       "publish_date": "2027-01-02",
-      "reason": "生成/校验失败或未产出可发布内容（详见 workflow run）",
+      "reason": "工作流在生成或发布步骤失败（详见 workflow run）",
       "report_id": "weekly:2027-01-02",
       "report_type": "weekly",
       "stage": "generate",
